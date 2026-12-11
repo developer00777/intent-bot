@@ -6,7 +6,8 @@ import json
 import pytest
 
 from backend import admin, data_catalog, explorer
-from backend.auth import create_user, sessions, users
+from backend.auth import users
+from tests.authkit import create_user, sessions
 from backend.db import db
 
 ROWS = ["Company,Country,Employees,Revenue (USD),Contact Email"]

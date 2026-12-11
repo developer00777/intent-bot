@@ -21,7 +21,7 @@ Other agents ──► /a2a (A2A JSON-RPC, user API key)
 | Area | Finding | Resolution |
 |---|---|---|
 | Accounts | home-grown username/password; optional self sign-up; no invite flow; no SSO | Better Auth service, invite-only, admin-issued password links, optional Google/Microsoft SSO (BETTER_AUTH_DESIGN.md) |
-| Roles | only `admin` / `analyst` | `admin`, `manager` (read-only oversight), `analyst` (USER_ROLES_AND_PERMISSIONS.md) |
+| Roles | only `admin` / `analyst` | five roles, Viewer to Super Admin, with a central permission service (USER_ROLES_AND_PERMISSIONS.md) |
 | Fresh environment | demo projects created at every start; UI, prompts and agent texts hard-coded to old datasets (SPAN, India, payroll, HR tech) | seeding off by default; generic texts; production config guard; init/reset scripts (FRESH_DEPLOYMENT_AND_DATA_RESET.md) |
 | Isolation | agent map listed every collection to any user; A2A tasks readable across users; secondary queries (analytics, insights) skipped PII masking and time limits; staging collections visible | fixed (SECURITY_REVIEW.md) |
 | Prompt injection via data | data could carry instructions or image URLs into generated UI | untrusted-data rule in prompts; remote images and markdown images refused by the sanitizer |

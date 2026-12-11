@@ -19,8 +19,9 @@ import json
 import pytest
 
 from backend import (a2a, admin, analytics, data_catalog, explorer, insights, monitors, opportunities, profiling,
-                     saved_questions, schema_discovery)
-from backend.auth import create_user, sessions, users
+                     schema_discovery, suggestions)
+from backend.auth import users
+from tests.authkit import create_user, sessions
 from backend.db import business_collection_names, db, is_internal_collection
 from backend.openui_engine import LineSanitizer, data_messages, opportunity_messages, web_research_ui
 from backend.schema_discovery import clear_schema_cache
@@ -42,7 +43,7 @@ def login(client, who):
 
 @pytest.fixture()
 def people(app_client, user):
-    for who, role in ((OTHER, "analyst"), (MANAGER, "manager"), (BOSS, "admin")):
+    for who, role in ((OTHER, "user"), (MANAGER, "manager"), (BOSS, "admin")):
         users.delete_many({"username": who["username"]})
         create_user(who["username"], who["password"], who["username"], role=role)
     yield
@@ -62,23 +63,24 @@ def people(app_client, user):
 # ---------------------------------------------------------------- 1. agent map
 
 
-def test_agent_map_is_open_to_everyone_and_hides_private_uploads(app_client, user, people):
+def test_agent_map_is_admin_only_and_hides_private_uploads(app_client, user, people):
     login(app_client, user)
     assert app_client.post("/api/catalog/upload", files=_file()).status_code == 201  # private
-    own = app_client.get("/api/admin/agents")
-    assert own.status_code == 200
-    assert "secret_plan" in {d["name"] for d in own.json()["data"]}  # the uploader sees their own
-    assert app_client.get("/api/admin/integrations").status_code == 200
+    assert app_client.get("/api/admin/agents").status_code == 403  # standard users: workspace only
+    assert app_client.get("/api/admin/integrations").status_code == 403
 
-    login(app_client, MANAGER)
+    login(app_client, MANAGER)  # full access, yet private uploads stay private
+    body = app_client.get("/api/admin/agents")
+    assert body.status_code == 200
+    assert "secret_plan" not in {d["name"] for d in body.json()["data"]}
+
+    login(app_client, BOSS)  # private means private: administrators included
     body = app_client.get("/api/admin/agents")
     assert body.status_code == 200
     names = {d["name"] for d in body.json()["data"]}
     assert "secret_plan" not in names and "span_companies" in names
     assert "data:secret_plan" not in json.dumps(body.json()["agents"])
-
-    login(app_client, BOSS)  # private means private: administrators included
-    assert "secret_plan" not in {d["name"] for d in app_client.get("/api/admin/agents").json()["data"]}
+    assert app_client.get("/api/admin/integrations").status_code == 200
     projects_view = app_client.get("/api/projects").json()
     assert "secret_plan" not in {d["name"] for d in projects_view["unassigned"]}
 
@@ -292,8 +294,8 @@ def test_secondary_reads_use_read_db_and_a_time_limit(monkeypatch, mongo):
     assert fake.calls[0][1]["max_time_ms"] == limit
 
     fake = _Recorder()
-    monkeypatch.setattr(saved_questions, "read_db", fake)
-    saved_questions.suggestions({"username": "tester", "role": "analyst"})
+    monkeypatch.setattr(suggestions, "read_db", fake)
+    suggestions.suggestions({"username": "tester", "role": "user"})
     assert fake.calls and all(kw.get("max_time_ms") == limit for _, kw in fake.calls)
 
 

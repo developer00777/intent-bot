@@ -16,7 +16,7 @@ API consoles:
     POST   /api/account/keys             -> new key (secret returned once)
     DELETE /api/account/keys/{id}        -> revoke
     PATCH  /api/account/profile          -> display name
-    POST   /api/account/password         -> change password
+    POST   /api/account/password         -> change password (through Better Auth)
     POST   /api/account/sessions/revoke  -> sign out other devices
 """
 
@@ -27,19 +27,16 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from backend import better_auth, permissions
 from backend.auth import (
     API_KEY_PREFIX,
     _token_hash,
     api_keys,
-    hash_password,
     record_event,
     revoke_api_keys,
     require_session_user,
-    sessions,
     users,
-    verify_password,
 )
-from backend import better_auth
 from backend.config import settings
 from backend.db import db
 
@@ -118,7 +115,7 @@ def _user_record(username):
 def daily_limit(user):
     """Messages per day for this user, or None for unlimited."""
 
-    if user.get("role") == "admin" or not settings.plan_limits_enforced:
+    if permissions.has(user, "usage:unlimited") or not settings.plan_limits_enforced:
         return None
     return plan_for(_user_record(user["username"]))["messages_per_day"]
 
@@ -206,13 +203,15 @@ def overview(user=Depends(require_session_user)):
             "username": user["username"],
             "display_name": user["display_name"],
             "role": user["role"],
+            "role_label": user["role_label"],
+            "permissions": user["permissions"],
             "created_at": record["created_at"].isoformat() if record.get("created_at") else None,
         },
         "plan": plan["id"],
         "plans": list(PLANS.values()),
         "billing_simulated": True,
-        "self_service_plans": settings.self_service_plans or user["role"] == "admin",
-        "limits_enforced": settings.plan_limits_enforced and user["role"] != "admin",
+        "self_service_plans": settings.self_service_plans or permissions.has(user, "users:update"),
+        "limits_enforced": settings.plan_limits_enforced and not permissions.has(user, "usage:unlimited"),
         "usage": _usage_summary(user),
         "api_keys": {
             "count": api_keys.count_documents({"username": user["username"], "revoked_at": None}),
@@ -229,7 +228,7 @@ class PlanChange(BaseModel):
 def change_plan(payload: PlanChange, user=Depends(require_session_user)):
     # Billing is simulated: letting users pick a plan would let anyone lift
     # their own message limit. Admins assign plans in the Admin console.
-    if not settings.self_service_plans and user.get("role") != "admin":
+    if not settings.self_service_plans and not permissions.has(user, "users:update"):
         raise HTTPException(
             status_code=403,
             detail={"code": "plan_change_forbidden",
@@ -252,10 +251,10 @@ class NewKey(BaseModel):
 
 
 @router.post("/keys", status_code=201)
-def create_key(payload: NewKey, user=Depends(require_session_user)):
+def create_key(payload: NewKey, user=Depends(permissions.require("api_keys:manage", session_only=True))):
     plan = plan_for(_user_record(user["username"]))
     active = api_keys.count_documents({"username": user["username"], "revoked_at": None})
-    if user["role"] != "admin" and active >= plan["api_keys"]:
+    if not permissions.has(user, "usage:unlimited") and active >= plan["api_keys"]:
         raise HTTPException(
             status_code=403,
             detail={
@@ -278,7 +277,7 @@ def create_key(payload: NewKey, user=Depends(require_session_user)):
         "revoked_at": None,
     }
     api_keys.insert_one(doc)
-    record_event("api_key.create", user["username"], details={"prefix": doc["prefix"], "suffix": doc["suffix"]})
+    record_event("api_key.create", user, details={"prefix": doc["prefix"], "suffix": doc["suffix"]})
     # The only time the full key is ever returned.
     return {"key": secret, **_public_key(doc)}
 
@@ -291,7 +290,7 @@ def revoke_key(key_id: str, user=Depends(require_session_user)):
     )
     if not result.matched_count:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "API key not found."})
-    record_event("api_key.revoke", user["username"], details={"key_id": key_id})
+    record_event("api_key.revoke", user, details={"key_id": key_id})
     return {"ok": True}
 
 
@@ -304,11 +303,10 @@ def update_profile(payload: ProfileUpdate, request: Request, user=Depends(requir
     name = " ".join(payload.display_name.split())
     if not name:
         raise HTTPException(status_code=422, detail={"code": "invalid_name", "message": "Enter a name."})
-    if better_auth.enabled():
-        status, body = better_auth.forward_auth_api("POST", "/api/auth/update-user", request, {"name": name})
-        if status != 200:
-            better_auth.raise_for(status, body, "Could not update your name.")
-        better_auth.forget_user(user["username"])
+    status, body = better_auth.forward_auth_api("POST", "/api/auth/update-user", request, {"name": name})
+    if status != 200:
+        better_auth.raise_for(status, body, "Could not update your name.")
+    better_auth.forget_user(user["username"])
     users.update_one({"username": user["username"]}, {"$set": {"display_name": name}})
     return {"display_name": name}
 
@@ -318,57 +316,32 @@ class PasswordChange(BaseModel):
     new_password: str = Field(min_length=8, max_length=200)
 
 
-def _current_token_hash(request):
-    token = request.cookies.get(settings.session_cookie_name)
-    return _token_hash(token) if token else None
-
-
 @router.post("/password")
 def change_password(payload: PasswordChange, request: Request, user=Depends(require_session_user)):
-    if better_auth.enabled():
-        # Better Auth checks the current password, stores the new one and signs
-        # out the other devices; API keys made under the old password stop here.
-        status, body = better_auth.forward_auth_api("POST", "/api/auth/change-password", request, {
-            "currentPassword": payload.current_password,
-            "newPassword": payload.new_password,
-            "revokeOtherSessions": True,
-        })
-        if status != 200:
-            if status in (400, 401):
-                raise HTTPException(status_code=400, detail={
-                    "code": "wrong_password",
-                    "message": "Your current password is incorrect, or the new one is too short (10+ characters).",
-                })
-            better_auth.raise_for(status, body, "Could not change your password.")
-        keys = revoke_api_keys(user["username"])
-        record_event("password.change", user["username"], request, {"api_keys_revoked": keys})
-        return {"ok": True}
-    record = _user_record(user["username"])
-    if not verify_password(payload.current_password, record.get("password_hash", "")):
-        raise HTTPException(
-            status_code=400,
-            detail={"code": "wrong_password", "message": "Your current password is incorrect."},
-        )
-    users.update_one(
-        {"username": user["username"]},
-        {"$set": {"password_hash": hash_password(payload.new_password)}},
-    )
-    # Every other device has to sign in again with the new password, and API
-    # keys created under the old password stop working.
-    sessions.delete_many({"username": user["username"], "token_hash": {"$ne": _current_token_hash(request)}})
+    # Better Auth checks the current password, stores the new one and signs
+    # out the other devices; API keys made under the old password stop here.
+    status, body = better_auth.forward_auth_api("POST", "/api/auth/change-password", request, {
+        "currentPassword": payload.current_password,
+        "newPassword": payload.new_password,
+        "revokeOtherSessions": True,
+    })
+    if status != 200:
+        if status in (400, 401):
+            record_event("password.change", user, request, outcome="failure")
+            raise HTTPException(status_code=400, detail={
+                "code": "wrong_password",
+                "message": "Your current password is incorrect, or the new one is too short (10+ characters).",
+            })
+        better_auth.raise_for(status, body, "Could not change your password.")
     keys = revoke_api_keys(user["username"])
-    record_event("password.change", user["username"], request, {"api_keys_revoked": keys})
+    record_event("password.change", user, request, {"api_keys_revoked": keys})
     return {"ok": True}
 
 
 @router.post("/sessions/revoke")
 def revoke_other_sessions(request: Request, user=Depends(require_session_user)):
-    if better_auth.enabled():
-        status, body = better_auth.forward_auth_api("POST", "/api/auth/revoke-other-sessions", request, {})
-        if status != 200:
-            better_auth.raise_for(status, body, "Could not sign out your other devices.")
-        return {"revoked": None}
-    result = sessions.delete_many(
-        {"username": user["username"], "token_hash": {"$ne": _current_token_hash(request)}}
-    )
-    return {"revoked": result.deleted_count}
+    status, body = better_auth.forward_auth_api("POST", "/api/auth/revoke-other-sessions", request, {})
+    if status != 200:
+        better_auth.raise_for(status, body, "Could not sign out your other devices.")
+    record_event("user.sessions_revoke_others", user, request)
+    return {"revoked": None}

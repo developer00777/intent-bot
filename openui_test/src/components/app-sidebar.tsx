@@ -3,11 +3,8 @@
 import { useEffect } from "react";
 import { AgentInterface, useNav } from "@openuidev/react-ui";
 import {
-  Bell,
-  BookOpen,
   ChevronDown,
   Database,
-  Globe2,
   Lightbulb,
   LogOut,
   Moon,
@@ -17,17 +14,17 @@ import {
   Search,
   Settings,
   ShieldCheck,
-  Sparkles,
   Sun,
   Table2,
-  Target,
   Workflow,
 } from "lucide-react";
 
-import { logout, type SessionUser } from "@/lib/api";
+import { can, logout, ROLE_LABELS, roleLabel, type SessionUser } from "@/lib/api";
 import { useLocalStorage } from "@/lib/use-browser";
 
-/** Tool pages, each rendered by an <AgentInterface.Route> in cloud-chat.tsx. */
+/** Tool pages, each rendered by an <AgentInterface.Route> in cloud-chat.tsx.
+ * "auto-insights", "monitors" and "geo" used to be sidebar items of their own;
+ * they are now tabs of Insights, and their keys still open the matching tab. */
 export const TOOL_ROUTES = {
   search: "search",
   explorer: "explorer",
@@ -35,10 +32,8 @@ export const TOOL_ROUTES = {
   insights: "insights",
   autoInsights: "auto-insights",
   monitors: "monitors",
-  opportunities: "opportunities",
   geo: "geo",
   catalog: "catalog",
-  prompts: "prompts",
   settings: "settings",
   admin: "admin",
   agents: "agents",
@@ -46,35 +41,35 @@ export const TOOL_ROUTES = {
   connections: "connections",
 } as const;
 
-const TOOLS = [
-  { path: TOOL_ROUTES.explorer, label: "Data explorer", icon: <Table2 size={16} /> },
+/** The data itself: what exists (and uploading more), and its rows. */
+const DATA_TOOLS = [
+  { path: TOOL_ROUTES.catalog, label: "My datasets", adminLabel: "Data catalog", icon: <Database size={16} /> },
+  { path: TOOL_ROUTES.explorer, label: "Data explorer", adminLabel: "Data explorer", icon: <Table2 size={16} /> },
+];
+
+/** What the data says. Insights holds Overview, Automated insights, KPI monitors and Maps as tabs. */
+const ANALYTICS_TOOLS = [
+  { path: TOOL_ROUTES.insights, label: "Insights", icon: <Lightbulb size={16} /> },
   { path: TOOL_ROUTES.lab, label: "Analytics lab", icon: <Orbit size={16} /> },
-  { path: TOOL_ROUTES.insights, label: "Insights studio", icon: <Lightbulb size={16} /> },
-  { path: TOOL_ROUTES.autoInsights, label: "Automated insights", icon: <Sparkles size={16} /> },
-  { path: TOOL_ROUTES.monitors, label: "KPI monitors", icon: <Bell size={16} /> },
-  { path: TOOL_ROUTES.opportunities, label: "Opportunities", icon: <Target size={16} /> },
-  { path: TOOL_ROUTES.geo, label: "Geo explorer", icon: <Globe2 size={16} /> },
 ];
 
-/** Workspace pages and who sees them. The backend enforces the same rules:
- *   manager - Admin console: people and roles (managers read-only, admins change)
- *   all     - every tool, for every signed-in user; each person sees only
- *             their own data (and data shared with them) */
-type Access = "admin" | "manager" | "all";
-const ADMIN_TOOLS: { path: string; label: string; icon: React.ReactNode; access: Access }[] = [
-  { path: TOOL_ROUTES.admin, label: "Admin console", icon: <ShieldCheck size={16} />, access: "manager" },
-  { path: TOOL_ROUTES.catalog, label: "Data catalog", icon: <Database size={16} />, access: "all" },
-  { path: TOOL_ROUTES.prompts, label: "Prompt library", icon: <BookOpen size={16} />, access: "all" },
-  { path: TOOL_ROUTES.connections, label: "Agent connections", icon: <Workflow size={16} />, access: "all" },
-  { path: TOOL_ROUTES.agents, label: "Agent map", icon: <Network size={16} />, access: "all" },
-  { path: TOOL_ROUTES.integrations, label: "Integrations", icon: <Plug size={16} />, access: "all" },
-];
+/** The permission each restricted page needs. The backend enforces the same
+ * rules (a refused call answers 403); hiding a page here is only a convenience.
+ * Every other page is part of the user workspace. */
+export const ROUTE_PERMISSIONS: Partial<Record<string, string>> = {
+  [TOOL_ROUTES.admin]: "users:read",
+  [TOOL_ROUTES.connections]: "integrations:manage",
+  [TOOL_ROUTES.agents]: "agents:read",
+  [TOOL_ROUTES.integrations]: "integrations:read",
+};
 
-function canSee(access: Access, role: string) {
-  if (access === "all") return true;
-  if (access === "manager") return role === "admin" || role === "manager";
-  return role === "admin";
-}
+/** Running the workspace: people, usage, and how the agents are connected. */
+const ADMIN_TOOLS: { path: string; label: string; icon: React.ReactNode }[] = [
+  { path: TOOL_ROUTES.admin, label: "Admin console", icon: <ShieldCheck size={16} /> },
+  { path: TOOL_ROUTES.connections, label: "Agent connections", icon: <Workflow size={16} /> },
+  { path: TOOL_ROUTES.agents, label: "Agent map", icon: <Network size={16} /> },
+  { path: TOOL_ROUTES.integrations, label: "Integrations", icon: <Plug size={16} /> },
+];
 
 /** Gear button that opens Settings (sidebar footer and mobile header). */
 export function SettingsButton({ className = "qc-icon-button" }: { className?: string }) {
@@ -138,8 +133,9 @@ function SearchShortcut() {
 }
 
 /**
- * ChatGPT/Claude-style sidebar: brand header, New chat + Search, a Tools
- * section, recent conversations, and the signed-in user at the bottom.
+ * Sidebar: brand header, New chat + Search + Prompt library, Data, Analytics,
+ * Artifacts, the Admin section (administrators; managers see the console only), recent
+ * conversations, and the signed-in user at the bottom.
  * Built from OpenUI's own sidebar parts, so collapse, mobile drawer and
  * tooltips keep working. Called as a function (not <AppSidebar/>) because
  * AgentInterface finds its slots by the type of its direct children.
@@ -170,13 +166,17 @@ export function renderSidebar({
         </div>
       </div>
 
-      <SideSection id="tools" label="Tools">
-        {TOOLS.map((tool) => (
-          <AgentInterface.SidebarItem
-            key={tool.path}
-            icon={tool.icon}
-            path={tool.path}
-          >
+      <SideSection id="data" label="Data">
+        {DATA_TOOLS.map((tool) => (
+          <AgentInterface.SidebarItem key={tool.path} icon={tool.icon} path={tool.path}>
+            {can(user, "projects:manage") ? tool.adminLabel : tool.label}
+          </AgentInterface.SidebarItem>
+        ))}
+      </SideSection>
+
+      <SideSection id="analytics" label="Analytics">
+        {ANALYTICS_TOOLS.map((tool) => (
+          <AgentInterface.SidebarItem key={tool.path} icon={tool.icon} path={tool.path}>
             {tool.label}
           </AgentInterface.SidebarItem>
         ))}
@@ -187,9 +187,10 @@ export function renderSidebar({
         <AgentInterface.ArtifactNav className="qc-side-artifacts" />
       </SideSection>
 
-      {user && (
+      {/* Users never see this section; admins and managers do. */}
+      {user && ADMIN_TOOLS.some((tool) => can(user, ROUTE_PERMISSIONS[tool.path] ?? "system:manage")) && (
         <SideSection id="admin" label="Admin">
-          {ADMIN_TOOLS.filter((tool) => canSee(tool.access, user.role)).map((tool) => (
+          {ADMIN_TOOLS.filter((tool) => can(user, ROUTE_PERMISSIONS[tool.path] ?? "system:manage")).map((tool) => (
             <AgentInterface.SidebarItem
               key={tool.path}
               icon={tool.icon}
@@ -211,15 +212,13 @@ export function renderSidebar({
             {user.display_name.slice(0, 1).toUpperCase()}
           </span>
           <span className="qc-side-user__text">
-            <strong>{user.display_name}</strong>
-            <span>
-              {user.role === "admin"
-                ? "Administrator"
-                : user.role === "manager"
-                  ? "Manager"
-                  : user.plan
-                  ? `${user.plan.charAt(0).toUpperCase()}${user.plan.slice(1)} plan`
-                  : "Analyst"}
+            <strong title={user.email ?? user.display_name}>{user.display_name}</strong>
+            {/* The role comes from the server (Better Auth); this badge only shows it. */}
+            <span
+              className={`qc-role-badge qc-role-badge--${ROLE_LABELS[user.role] ? user.role : "user"}`}
+              title="Your role is set by an administrator"
+            >
+              {user.role_label ?? roleLabel(user.role)}
             </span>
           </span>
           <SettingsButton className="qc-side-user__action" />

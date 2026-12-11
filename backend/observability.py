@@ -55,6 +55,7 @@ class Trace:
         self.spans = []
         self.fallback_used = False
         self.repaired = False
+        self.collections = []
 
     def span(self, name, latency, **data):
         self.spans.append({"name": name, "latency_s": round(latency, 3), **data})
@@ -128,6 +129,8 @@ def finish_trace(trace):
     with _lock:
         _recent.append(summary)
 
+    _store_query_event(trace, summary)
+
     try:
         LOG_DIR.mkdir(exist_ok=True)
         with REQUEST_LOG.open("a", encoding="utf-8") as handle:
@@ -149,6 +152,34 @@ def finish_trace(trace):
         threading.Thread(target=_send_langfuse, args=(summary,), daemon=True).start()
 
     return summary
+
+
+def _store_query_event(trace, summary):
+    """One row per answered question in MongoDB, for the admin analytics.
+
+    Holds who asked, when, how it was routed, whether it worked and how long
+    it took. Never the question or the answer.
+    """
+
+    try:
+        from backend.db import db  # local import: keeps this module importable without MongoDB
+
+        db["app_query_events"].insert_one({
+            "at": datetime.now(timezone.utc),
+            "trace_id": summary["trace_id"],
+            "username": summary["user"],
+            "route": summary["route"],
+            "status": summary["status"],
+            "ok": summary["status"] == "ok",
+            "latency_s": summary["latency_s"],
+            "tokens": summary["total_tokens"],
+            "cost_usd": summary["cost_usd"],
+            "fallback_used": summary["fallback_used"],
+            "repaired": summary["repaired"],
+            "collections": list(getattr(trace, "collections", None) or []),
+        })
+    except Exception as error:  # noqa: BLE001 - analytics must never break an answer
+        logger.warning("could not store query event: %s", type(error).__name__)
 
 
 def _percentile(values, pct):

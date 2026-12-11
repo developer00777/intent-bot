@@ -1,33 +1,33 @@
 "use client";
 
-import { ArrowLeft, ArrowRight, Eye, EyeOff, Fingerprint, Lock, Mail, Moon, ShieldCheck, Sun } from "lucide-react";
-import { useCallback, useEffect, useId, useState, type FormEvent } from "react";
+import { ArrowLeft, ArrowRight, Eye, EyeOff, Fingerprint, Lock, MailCheck, Moon, Sun } from "lucide-react";
+import { useEffect, useId, useState, type FormEvent } from "react";
 import { useSearchParams } from "next/navigation";
 import { useSystemThemeMode } from "@openuidev/react-ui";
 
-import { clearLocalPreferences, errorMessage, fetchAuthConfig, type AuthProvider } from "@/lib/api";
+import { clearLocalPreferences, errorMessage, fetchAuthOptions } from "@/lib/api";
+import { markLogin, track } from "@/lib/analytics";
 import { useLocalStorage } from "@/lib/use-browser";
 
 /**
- * Sign-in page.
+ * Sign-in, sign-up and "forgot password" (Better Auth, see auth-service/).
  *
- * With Better Auth (production), the way AI assistants sign people in:
- *  - Email code (EMAIL_CODE_SIGNIN=true): enter your email, a 6-digit code is
- *    emailed, type it, you are in. New addresses get their own empty workspace
- *    when SELF_SIGNUP=true. "Use a password instead" is the secondary option.
- *  - Email + password: then the emailed code (or an authenticator-app code /
- *    backup code) as the second step.
- *  - Optional: "Continue with Google / Microsoft" and passkeys, shown only when
+ *  - Email + password: a normal sign-in, no emailed link. (Only when the
+ *    operator sets EMAIL_VERIFICATION=true must a new address first be
+ *    confirmed with an emailed link.)
+ *  - "Continue with Google / Microsoft" and passkeys, shown only when
  *    configured on the auth service.
+ *  - "Forgot password?" emails a single-use link. The answer is the same
+ *    whether or not the address has an account.
  *
- * With the built-in login (development): username + password, and an
- * optional "Create account" tab when ALLOW_SIGNUP is on.
+ * Which of these are offered comes from the auth service; nothing here decides
+ * who may sign in.
  */
 
-export type AuthMode = "signin" | "signup";
+export type AuthMode = "signin" | "signup" | "forgot";
 type SsoProvider = "google" | "microsoft";
 
-const USERNAME_RE = /^[a-z0-9][a-z0-9._-]{2,31}$/;
+export const MIN_PASSWORD = 10;
 
 const BACKEND_DOWN_LOCAL =
   "The backend isn't running. Start it with start.ps1 (or: uvicorn backend.main:app --reload) and refresh.";
@@ -41,8 +41,8 @@ const MONGO_DOWN_HOSTED = "The database is unreachable right now. Please try aga
 const HEALTH_RETRY_MS = 4_000;
 const HEALTH_MAX_WAIT_MS = 90_000;
 
-/* Messages for errors returned to /login?error=... after single sign-on. */
-const SSO_ERRORS: Record<string, string> = {
+/* Messages for errors returned to /auth-error?error=... (or /login?error=...) after single sign-on. */
+export const SSO_ERRORS: Record<string, string> = {
   signup_disabled: "There is no account for that email address yet.",
   "signup disabled": "There is no account for that email address yet.",
   unable_to_link_account:
@@ -51,7 +51,8 @@ const SSO_ERRORS: Record<string, string> = {
   account_already_linked_to_different_user: "That sign-in is already connected to another account.",
   email_not_found: "The provider didn't share an email address. Sign in with your password instead.",
   email_not_verified: "Your email address isn't verified with that provider.",
-  banned: "This account is disabled. Contact your administrator.",
+  banned: "This account is suspended. Contact your administrator.",
+  account_not_linked: "An account with that email address already exists. Sign in with your password, then connect the provider in Settings.",
   access_denied: "Sign-in was cancelled.",
 };
 
@@ -95,6 +96,17 @@ const SSO_LABELS: Record<SsoProvider, { label: string; logo: React.ReactNode }> 
   microsoft: { label: "Continue with Microsoft", logo: <MicrosoftLogo /> },
 };
 
+/** A rough guide for the person choosing a password; the server enforces the real minimum. */
+export function passwordStrength(password: string): { score: 0 | 1 | 2 | 3 | 4; label: string } {
+  if (!password) return { score: 0, label: "" };
+  if (password.length < MIN_PASSWORD) return { score: 1, label: `Too short: ${MIN_PASSWORD - password.length} more character${MIN_PASSWORD - password.length === 1 ? "" : "s"}` };
+  const kinds = [/[a-z]/, /[A-Z]/, /\d/, /[^A-Za-z0-9]/].filter((re) => re.test(password)).length;
+  const repeats = /^(.)\1+$/.test(password) || /^(0123456789|1234567890|abcdefghij|qwertyuiop)/i.test(password);
+  if (repeats || kinds === 1) return { score: 2, label: "Weak: mix letters, numbers and symbols" };
+  if (password.length >= 16 || (kinds >= 3 && password.length >= 12)) return { score: 4, label: "Strong" };
+  return { score: 3, label: "Good" };
+}
+
 export function PasswordField({
   id,
   label,
@@ -103,6 +115,7 @@ export function PasswordField({
   autoComplete,
   hint,
   aside,
+  meter = false,
 }: {
   id: string;
   label: string;
@@ -111,6 +124,8 @@ export function PasswordField({
   autoComplete: string;
   hint?: string;
   aside?: React.ReactNode;
+  /** Show the strength meter (new passwords only). */
+  meter?: boolean;
 }) {
   const [visible, setVisible] = useState(false);
   return (
@@ -139,13 +154,18 @@ export function PasswordField({
           {visible ? <EyeOff size={17} /> : <Eye size={17} />}
         </button>
       </div>
+      {meter && value && (
+        <div className="auth-meter" data-score={passwordStrength(value).score} role="status" aria-live="polite">
+          <span className="auth-meter__bar" aria-hidden="true"><i /><i /><i /><i /></span>
+          <span className="auth-meter__label">{passwordStrength(value).label}</span>
+        </div>
+      )}
       {hint && <p id={`${id}-hint`} className="auth-hint">{hint}</p>}
     </div>
   );
 }
 
-type Step = "email" | "code" | "password" | "second";
-type SecondMethod = "otp" | "totp" | "backup";
+type Step = "password" | "forgot" | "forgot-sent" | "verify";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const RESEND_SECONDS = 30;
@@ -171,28 +191,23 @@ export function AuthScreen({ initialMode }: { initialMode: AuthMode }) {
   const systemMode = useSystemThemeMode();
   const [savedTheme, setSavedTheme] = useLocalStorage("queryable-chat-theme");
   const theme = savedTheme === "dark" || savedTheme === "light" ? savedTheme : systemMode;
-  const arrivedForCode = params.get("verify") === "email";
 
-  // What the services offer (filled in on load).
-  const [provider, setProvider] = useState<AuthProvider | null>(null);
-  const [localSignup, setLocalSignup] = useState(false);
+  // What the auth service offers (filled in on load).
   const [selfSignup, setSelfSignup] = useState(false);
-  const [emailCode, setEmailCode] = useState(false);
+  const [resetByEmail, setResetByEmail] = useState(false);
+  const [verifyEmails, setVerifyEmails] = useState(false);
   const [passkeysOn, setPasskeysOn] = useState(false);
   const [passkeySupported, setPasskeySupported] = useState(false);
   const [ssoProviders, setSsoProviders] = useState<SsoProvider[]>([]);
 
   // Where the person is in the flow.
-  const [step, setStep] = useState<Step>(arrivedForCode ? "second" : "password");
-  const [mode, setMode] = useState<AuthMode>(initialMode);
-  const [second, setSecond] = useState<SecondMethod>("otp");
-  const [secondMethods, setSecondMethods] = useState<string[]>(arrivedForCode ? ["otp"] : []);
+  const [step, setStep] = useState<Step>(initialMode === "forgot" ? "forgot" : "password");
+  const [mode, setMode] = useState<AuthMode>(initialMode === "signup" ? "signup" : "signin");
 
   const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
-  const [code, setCode] = useState("");
   const [error, setError] = useState(() => {
     const value = params.get("error");
     return value ? SSO_ERRORS[value] ?? "Single sign-on didn't complete. Please try again." : "";
@@ -205,56 +220,32 @@ export function AuthScreen({ initialMode }: { initialMode: AuthMode }) {
   const [cooldown, setCooldown] = useState(0);
 
   const expired = params.get("expired") === "1";
-  const usesEmail = provider === "better_auth";
-  const canSignUp = usesEmail ? selfSignup : localSignup;
+  const canSignUp = selfSignup;
   const isSignup = step === "password" && mode === "signup" && canSignUp;
   const cleanEmail = email.trim().toLowerCase();
-  const backupMode = step === "second" && second === "backup";
 
   const failMessage = (response: Response, fallback: string) =>
     errorMessage(response, response.status >= 500 ? backendDownMessage() : fallback);
 
-  // Sends the emailed code for the second step (after a password or an invite).
-  const sendSecondCode = useCallback(async () => {
-    try {
-      const response = await postJson("/api/auth/two-factor/send-otp", {});
-      if (!response.ok) {
-        setError(await errorMessage(response, "We couldn't send the code. Please sign in again."));
-        return;
-      }
-      setCooldown(RESEND_SECONDS);
-      setNotice("We emailed you a 6-digit code.");
-    } catch {
-      setError(backendDownMessage());
-    }
-  }, []);
+  // Declared before the effect below, which removes the query string it reads.
+  useEffect(() => {
+    track("login_page_viewed", { mode: initialMode, expired: new URLSearchParams(window.location.search).has("expired") });
+  }, [initialMode]);
 
   useEffect(() => {
-    // Drop ?error= / ?expired= / ?verify= from the address bar once read.
+    // Drop ?error= / ?expired= from the address bar once read.
     if (window.location.search) window.history.replaceState(null, "", window.location.pathname);
 
-    fetchAuthConfig()
-      .then((config) => {
-        setProvider(config.provider);
-        setLocalSignup(config.signup_enabled);
-        if (config.provider !== "better_auth") {
-          if (!config.signup_enabled) setMode("signin");
-          return;
-        }
-        fetch("/api/auth/onboarding/providers", { cache: "no-store" })
-          .then((response) => (response.ok ? response.json() : {}))
-          .then((data: { providers?: string[]; self_signup?: boolean; passkeys?: boolean; email_code?: boolean }) => {
-            setSsoProviders((data.providers ?? []).filter((p): p is SsoProvider => p === "google" || p === "microsoft"));
-            setSelfSignup(Boolean(data.self_signup));
-            setPasskeysOn(Boolean(data.passkeys));
-            setEmailCode(Boolean(data.email_code));
-            if (!data.self_signup) setMode("signin");
-            // The emailed code is the main way in; the password form is the fallback.
-            if (data.email_code) setStep((current) => (current === "password" ? "email" : current));
-          })
-          .catch(() => setSsoProviders([]));
+    fetchAuthOptions()
+      .then((data) => {
+        setSsoProviders(data.providers.filter((p): p is SsoProvider => p === "google" || p === "microsoft"));
+        setSelfSignup(data.self_signup);
+        setPasskeysOn(data.passkeys);
+        setResetByEmail(data.password_reset);
+        setVerifyEmails(data.email_verification);
+        if (!data.self_signup) setMode("signin");
       })
-      .catch(() => setProvider("local"));
+      .catch(() => setSsoProviders([]));
 
     // Say up front which service is down instead of failing on submit. A
     // hosted backend may be cold-starting, so keep retrying for a while.
@@ -281,14 +272,11 @@ export function AuthScreen({ initialMode }: { initialMode: AuthMode }) {
     import("@simplewebauthn/browser")
       .then(({ browserSupportsWebAuthn }) => { if (!cancelled) setPasskeySupported(browserSupportsWebAuthn()); })
       .catch(() => undefined);
-    // Arrived from an invite link with the emailed code pending: send it now.
-    const codeTimer = arrivedForCode ? setTimeout(() => void sendSecondCode(), 0) : undefined;
     return () => {
       cancelled = true;
       if (timer) clearTimeout(timer);
-      if (codeTimer) clearTimeout(codeTimer);
     };
-  }, [arrivedForCode, sendSecondCode]);
+  }, []);
 
   useEffect(() => {
     if (cooldown <= 0) return;
@@ -300,13 +288,12 @@ export function AuthScreen({ initialMode }: { initialMode: AuthMode }) {
     setStep(next);
     setError("");
     setNotice("");
-    setCode("");
     setPassword("");
     setConfirm("");
     setForgot(false);
   };
 
-  const switchMode = (next: AuthMode) => {
+  const switchMode = (next: "signin" | "signup") => {
     setMode(next);
     setError("");
     setPassword("");
@@ -314,15 +301,24 @@ export function AuthScreen({ initialMode }: { initialMode: AuthMode }) {
     window.history.replaceState(null, "", next === "signup" ? "/signup" : "/login");
   };
 
-  const finish = () => {
-    // A different person may have used this browser before.
-    clearLocalPreferences();
-    window.location.assign("/");
+  // ---------------- Forgot password and email verification ----------------
+
+  const openForgot = () => {
+    if (!resetByEmail) {
+      setForgot((value) => !value);
+      return;
+    }
+    go("forgot");
+    window.history.replaceState(null, "", "/forgot-password");
   };
 
-  // ---------------- Email code (main flow) ----------------
+  const backToSignIn = () => {
+    go("password");
+    setMode("signin");
+    window.history.replaceState(null, "", "/login");
+  };
 
-  const sendSignInCode = async (event?: FormEvent) => {
+  const requestReset = async (event?: FormEvent) => {
     event?.preventDefault();
     if (busy) return;
     if (!EMAIL_RE.test(cleanEmail)) {
@@ -332,17 +328,19 @@ export function AuthScreen({ initialMode }: { initialMode: AuthMode }) {
     setBusy(true);
     setError("");
     try {
-      const response = await postJson("/api/auth/email-otp/send-verification-otp", { email: cleanEmail, type: "sign-in" });
+      const response = await postJson("/api/auth/request-password-reset", { email: cleanEmail, redirectTo: "/reset-password" });
       if (!response.ok) {
-        setError(await failMessage(response, "We couldn't send a code right now. Please try again."));
+        setError(response.status === 429
+          ? "Too many requests. Please wait a minute and try again."
+          : response.status === 404
+            ? "Password reset by email isn't available. Ask your administrator for a password link."
+            : await failMessage(response, "We couldn't send the email right now. Please try again."));
         return;
       }
-      setStep("code");
-      setCode("");
+      // The same answer whether or not the address has an account.
+      track("password_reset_requested");
+      setStep("forgot-sent");
       setCooldown(RESEND_SECONDS);
-      setNotice(canSignUp
-        ? `We sent a 6-digit code to ${maskEmail(cleanEmail)}.`
-        : `If ${maskEmail(cleanEmail)} has an account, a 6-digit code is on its way.`);
     } catch {
       setError(backendDownMessage());
     } finally {
@@ -350,69 +348,64 @@ export function AuthScreen({ initialMode }: { initialMode: AuthMode }) {
     }
   };
 
-  const verifySignInCode = async (event: FormEvent) => {
-    event.preventDefault();
-    if (busy) return;
-    if (!/^\d{6}$/.test(code)) {
-      setError("Enter the 6-digit code from the email.");
-      return;
-    }
+  const resendVerification = async () => {
+    if (busy || cooldown > 0) return;
     setBusy(true);
     setError("");
     try {
-      const response = await postJson("/api/auth/sign-in/email-otp", { email: cleanEmail, otp: code, name: cleanEmail.split("@")[0] });
+      const response = await postJson("/api/auth/send-verification-email", { email: cleanEmail, callbackURL: "/verify-email" });
       if (!response.ok) {
-        setCode("");
-        setError(await failMessage(response, "That code isn't valid or has expired. Request a new one."));
+        setError(response.status === 429
+          ? "Too many requests. Please wait a minute and try again."
+          : await failMessage(response, "We couldn't send the email right now. Please try again."));
         return;
       }
-      finish();
+      track("email_verification_sent", { resend: true });
+      setCooldown(RESEND_SECONDS);
+      setNotice("We sent the link again.");
     } catch {
       setError(backendDownMessage());
     } finally {
       setBusy(false);
     }
+  };
+
+  const finish = (method: "password" | "passkey" | "signup" = "password") => {
+    markLogin(method);
+    // A different person may have used this browser before.
+    clearLocalPreferences();
+    window.location.assign("/");
   };
 
   // ---------------- Email + password ----------------
 
   const validatePassword = (): string => {
-    if (usesEmail && !EMAIL_RE.test(cleanEmail)) return "Enter a valid email address.";
+    if (!EMAIL_RE.test(cleanEmail)) return "Enter a valid email address.";
     if (!isSignup) return "";
-    if (!usesEmail && !USERNAME_RE.test(cleanEmail)) {
-      return "Usernames are 3–32 characters: letters, numbers, dots, dashes or underscores.";
-    }
-    const minimum = usesEmail ? 10 : 8;
-    if (password.length < minimum) return `Use at least ${minimum} characters for your password.`;
+    if (password.length < MIN_PASSWORD) return `Use at least ${MIN_PASSWORD} characters for your password.`;
     if (password !== confirm) return "The two passwords don't match.";
     return "";
   };
 
   const signInWithPassword = async () => {
-    const response = await postJson(usesEmail ? "/api/auth/sign-in/email" : "/api/auth/login",
-      usesEmail ? { email: cleanEmail, password } : { username: email, password });
+    const response = await postJson("/api/auth/sign-in/email", { email: cleanEmail, password, callbackURL: "/verify-email" });
     if (!response.ok) {
-      setError(await failMessage(response, usesEmail ? "Incorrect email or password." : "Incorrect username or password."));
+      const body = (await response.clone().json().catch(() => ({}))) as { code?: string };
+      if (body.code === "EMAIL_NOT_VERIFIED") {
+        // The password was right; the address still has to be confirmed. A fresh link was just emailed.
+        track("email_verification_sent", { resend: false });
+        setPassword("");
+        setConfirm("");
+        setStep("verify");
+        setCooldown(RESEND_SECONDS);
+        return;
+      }
+      track("login_failed", { method: "password", status: response.status, reason: body.code === "ACCOUNT_LOCKED" ? "locked" : "rejected" });
+      setError(await failMessage(response, "Incorrect email or password."));
       if (response.status === 503) setServiceIssue("");
       return;
     }
-    const result = (await response.json().catch(() => ({}))) as { twoFactorRedirect?: boolean; twoFactorMethods?: string[] };
-    if (!result.twoFactorRedirect) {
-      finish();
-      return;
-    }
-    const methods = result.twoFactorMethods ?? [];
-    setSecondMethods(methods);
-    setPassword("");
-    setConfirm("");
-    setCode("");
-    setStep("second");
-    if (methods.includes("otp")) {
-      setSecond("otp");
-      await sendSecondCode();
-    } else {
-      setSecond("totp");
-    }
+    finish();
   };
 
   const submitPassword = async (event: FormEvent) => {
@@ -427,56 +420,30 @@ export function AuthScreen({ initialMode }: { initialMode: AuthMode }) {
     setBusy(true);
     try {
       if (isSignup) {
-        const response = usesEmail
-          ? await postJson("/api/auth/sign-up/email", { email: cleanEmail, password, name: name.trim() || cleanEmail.split("@")[0] })
-          : await postJson("/api/auth/signup", { username: email.trim(), password, display_name: name.trim() });
+        const response = await postJson("/api/auth/sign-up/email", {
+          email: cleanEmail, password, name: name.trim() || cleanEmail.split("@")[0], callbackURL: "/verify-email",
+        });
         if (!response.ok) {
           setError(await failMessage(response, "Could not create your account."));
           return;
         }
         const result = (await response.json().catch(() => ({}))) as { token?: string | null };
-        if (!usesEmail || result.token) {
-          finish();
+        track("signup_success", { verification_required: !result.token && verifyEmails });
+        if (result.token) {
+          finish("signup");
           return;
         }
-        // Account created without a session: sign in (with the emailed code when on).
+        if (verifyEmails) {
+          // No session until the emailed link is used.
+          setPassword("");
+          setConfirm("");
+          setStep("verify");
+          setCooldown(RESEND_SECONDS);
+          return;
+        }
+        // Account created without a session: sign in.
       }
       await signInWithPassword();
-    } catch {
-      setError(backendDownMessage());
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  // ---------------- Second step after a password ----------------
-
-  const verifySecond = async (event: FormEvent) => {
-    event.preventDefault();
-    if (busy) return;
-    const value = second === "backup" ? code.trim() : code.replace(/\s+/g, "");
-    if (second !== "backup" && !/^\d{6}$/.test(value)) {
-      setError(second === "otp" ? "Enter the 6-digit code from the email." : "Enter the 6-digit code from your authenticator app.");
-      return;
-    }
-    setError("");
-    setBusy(true);
-    try {
-      const url = second === "otp" ? "/api/auth/two-factor/verify-otp"
-        : second === "totp" ? "/api/auth/two-factor/verify-totp" : "/api/auth/two-factor/verify-backup-code";
-      const response = await postJson(url, { code: value });
-      if (!response.ok) {
-        setCode("");
-        const message = await failMessage(response, "That code isn't valid.");
-        if (/cookie|expired/i.test(message)) {
-          go(emailCode ? "email" : "password");
-          setError("That sign-in attempt expired. Please start again.");
-        } else {
-          setError(message);
-        }
-        return;
-      }
-      finish();
     } catch {
       setError(backendDownMessage());
     } finally {
@@ -491,13 +458,15 @@ export function AuthScreen({ initialMode }: { initialMode: AuthMode }) {
     setError("");
     setRedirecting(sso);
     try {
-      const response = await postJson("/api/auth/sign-in/social", { provider: sso, callbackURL: "/", errorCallbackURL: "/login" });
+      const response = await postJson("/api/auth/sign-in/social", { provider: sso, callbackURL: "/", errorCallbackURL: "/auth-error" });
       const body = (await response.json().catch(() => ({}))) as { url?: string; message?: string };
       if (!response.ok || !body.url) {
+        track("login_failed", { method: "sso", provider: sso, reason: "unavailable" });
         setError(body.message ?? "Single sign-on is unavailable right now.");
         setRedirecting(null);
         return;
       }
+      markLogin("sso");
       clearLocalPreferences();
       window.location.assign(body.url); // the provider's sign-in page
     } catch {
@@ -517,9 +486,10 @@ export function AuthScreen({ initialMode }: { initialMode: AuthMode }) {
       const assertion = await startAuthentication({ optionsJSON: await options.json() });
       const response = await postJson("/api/auth/passkey/verify-authentication", { response: assertion });
       if (!response.ok) throw new Error(await errorMessage(response, "That passkey isn't registered for an account here."));
-      finish();
+      finish("passkey");
     } catch (problem) {
       const errorName = (problem as { name?: string })?.name;
+      track("login_failed", { method: "passkey", reason: errorName === "NotAllowedError" || errorName === "AbortError" ? "cancelled" : "rejected" });
       if (errorName === "NotAllowedError" || errorName === "AbortError") setError("Passkey sign-in was cancelled.");
       else setError(problem instanceof Error ? problem.message : "Passkey sign-in failed.");
     } finally {
@@ -530,39 +500,20 @@ export function AuthScreen({ initialMode }: { initialMode: AuthMode }) {
   // ---------------- Render ----------------
 
   const nextTheme = theme === "dark" ? "light" : "dark";
-  const onEntry = step === "email" || step === "password";
-  const showSso = usesEmail && ssoProviders.length > 0 && onEntry;
-  const showPasskey = usesEmail && passkeysOn && passkeySupported && onEntry && !isSignup;
-  const emailedStep = step === "code" || (step === "second" && second === "otp");
+  const onEntry = step === "password";
+  const showSso = ssoProviders.length > 0 && onEntry;
+  const showPasskey = passkeysOn && passkeySupported && onEntry && !isSignup;
+  const linkStep = step === "forgot-sent" || step === "verify";
 
-  const title = emailedStep ? "Check your email"
-    : step === "second" ? "Two-step verification"
+  const title = linkStep ? "Check your email"
+    : step === "forgot" ? "Forgot your password?"
       : isSignup ? "Create your account"
-        : step === "email" ? (canSignUp ? "Log in or sign up" : "Log in")
-          : "Welcome back";
-  const subtitle = emailedStep ? notice || "Enter the 6-digit code we emailed you."
-    : step === "second" ? (second === "totp" ? "Enter the 6-digit code from your authenticator app." : "Enter one of the backup codes you saved.")
-      : isSignup ? "Your own private workspace. Upload data and start asking questions."
-        : "Continue to Queryable Chatbot";
-
-  const codeField = (
-    <div className="auth-field">
-      <label className="auth-label" htmlFor={`${ids}-code`}>{backupMode ? "Backup code" : "Code"}</label>
-      <input
-        id={`${ids}-code`}
-        className={`auth-input ${backupMode ? "" : "auth-x__otp"}`}
-        inputMode={backupMode ? "text" : "numeric"}
-        autoComplete="one-time-code"
-        autoCapitalize="none"
-        spellCheck={false}
-        autoFocus
-        maxLength={backupMode ? 32 : 6}
-        placeholder={backupMode ? "xxxxx-xxxxx" : "000000"}
-        value={code}
-        onChange={(event) => setCode(backupMode ? event.target.value : event.target.value.replace(/\D/g, "").slice(0, 6))}
-      />
-    </div>
-  );
+        : "Welcome back";
+  const subtitle = step === "forgot-sent" ? `If ${maskEmail(cleanEmail)} has an account, a link to choose a new password is on its way. It works once and expires soon.`
+    : step === "verify" ? `We sent a link to ${maskEmail(cleanEmail)}. Open it to confirm your address and finish signing in.`
+      : step === "forgot" ? "Enter your email address and we'll send you a link to choose a new one."
+        : isSignup ? "Your own private workspace. Upload data and start asking questions."
+          : "Continue to Queryable Chatbot";
 
   return (
     <main className="qc-app auth auth-pro auth-x" data-theme={theme}>
@@ -585,10 +536,7 @@ export function AuthScreen({ initialMode }: { initialMode: AuthMode }) {
         </a>
 
         <section className="auth-pro__card auth-x__card" aria-labelledby={`${ids}-title`}>
-          {emailedStep && <span className="auth-x__badge"><Mail size={14} aria-hidden="true" /> Code sent</span>}
-          {step === "second" && !emailedStep && (
-            <span className="auth-x__badge"><ShieldCheck size={14} aria-hidden="true" /> Extra security step</span>
-          )}
+          {linkStep && <span className="auth-x__badge"><MailCheck size={14} aria-hidden="true" /> Link sent</span>}
           <h1 id={`${ids}-title`} className="auth-pro__title">{title}</h1>
           <p className="auth-pro__subtitle">{subtitle}</p>
 
@@ -607,9 +555,7 @@ export function AuthScreen({ initialMode }: { initialMode: AuthMode }) {
           {error && <p className="auth-pro__alert auth-pro__alert--error" role="alert">{error}</p>}
           {forgot && !error && step === "password" && (
             <p className="auth-pro__alert" role="status">
-              {emailCode
-                ? "Choose “Email me a code instead” to sign in without your password, then set a new one in Settings."
-                : "Ask your administrator for a password link. It lets you choose a new password once and signs out your other devices."}
+              Ask your administrator for a password link. It lets you choose a new password once and signs out your other devices.
             </p>
           )}
 
@@ -633,78 +579,42 @@ export function AuthScreen({ initialMode }: { initialMode: AuthMode }) {
             </>
           )}
 
-          {step === "email" && (
-            <form className="auth-pro__form" onSubmit={sendSignInCode} noValidate>
+          {step === "forgot" && (
+            <form className="auth-pro__form" onSubmit={requestReset} noValidate>
               <div className="auth-field">
-                <label className="auth-label" htmlFor={`${ids}-email`}>Email</label>
-                <input id={`${ids}-email`} className="auth-input" type="email" inputMode="email" autoComplete="email"
+                <label className="auth-label" htmlFor={`${ids}-forgot-email`}>Email</label>
+                <input id={`${ids}-forgot-email`} className="auth-input" type="email" inputMode="email" autoComplete="email"
                   autoCapitalize="none" spellCheck={false} autoFocus required placeholder="name@company.com"
                   value={email} onChange={(event) => setEmail(event.target.value)} />
               </div>
               <button className="auth-pro__submit" type="submit" disabled={busy || !email}>
-                {busy ? "Sending code…" : "Continue with email"}
+                {busy ? "Sending link…" : "Send reset link"}
                 {!busy && <ArrowRight size={16} />}
               </button>
-              <p className="auth-x__muted">We&apos;ll email you a 6-digit code. No password needed.</p>
-              <button type="button" className="auth-pro__hint-link auth-x__center" onClick={() => go("password")}>
-                Use a password instead
+              <button type="button" className="auth-x__back auth-x__center" onClick={backToSignIn}>
+                <ArrowLeft size={14} aria-hidden="true" /> Back to sign in
               </button>
             </form>
           )}
 
-          {step === "code" && (
-            <form className="auth-pro__form" onSubmit={verifySignInCode} noValidate>
-              {codeField}
-              <button className="auth-pro__submit" type="submit" disabled={busy || code.length !== 6}>
-                {busy ? "Verifying…" : "Continue"}
-                {!busy && <ArrowRight size={16} />}
-              </button>
+          {linkStep && (
+            <div className="auth-pro__form">
+              {notice && !error && <p className="auth-pro__alert" role="status">{notice}</p>}
+              <ul className="auth-x__steps">
+                <li>Open the email from Queryable Chatbot.</li>
+                <li>{step === "verify" ? "Click “Confirm email address”." : "Click “Choose a new password”."}</li>
+                <li>Nothing there? Check spam, then send it again.</li>
+              </ul>
               <div className="auth-x__row">
-                <button type="button" className="auth-x__back" onClick={() => go("email")}>
-                  <ArrowLeft size={14} aria-hidden="true" /> Use a different email
+                <button type="button" className="auth-x__back" onClick={backToSignIn}>
+                  <ArrowLeft size={14} aria-hidden="true" /> Back to sign in
                 </button>
-                <button type="button" className="auth-pro__hint-link" disabled={cooldown > 0 || busy} onClick={() => void sendSignInCode()}>
-                  {cooldown > 0 ? `Resend in ${cooldown}s` : "Resend code"}
-                </button>
-              </div>
-            </form>
-          )}
-
-          {step === "second" && (
-            <form className="auth-pro__form" onSubmit={verifySecond} noValidate>
-              {codeField}
-              <button className="auth-pro__submit" type="submit" disabled={busy || !code}>
-                {busy ? "Verifying…" : "Verify and continue"}
-                {!busy && <ArrowRight size={16} />}
-              </button>
-              <div className="auth-x__row">
-                {second === "otp" ? (
-                  <button type="button" className="auth-pro__hint-link" disabled={cooldown > 0} onClick={() => void sendSecondCode()}>
-                    {cooldown > 0 ? `Resend in ${cooldown}s` : "Resend code"}
-                  </button>
-                ) : <span />}
-                <button type="button" className="auth-x__back" onClick={() => go(emailCode ? "email" : "password")}>
-                  <ArrowLeft size={14} aria-hidden="true" /> Back
+                <button type="button" className="auth-pro__hint-link" disabled={cooldown > 0 || busy}
+                  onClick={() => void (step === "verify" ? resendVerification() : requestReset())}>
+                  {cooldown > 0 ? `Send again in ${cooldown}s` : "Send again"}
                 </button>
               </div>
-              <div className="auth-x__alts">
-                {secondMethods.includes("otp") && second !== "otp" && (
-                  <button type="button" className="auth-pro__hint-link" onClick={() => { setSecond("otp"); setCode(""); setError(""); void sendSecondCode(); }}>
-                    Email me a code
-                  </button>
-                )}
-                {secondMethods.includes("totp") && second !== "totp" && (
-                  <button type="button" className="auth-pro__hint-link" onClick={() => { setSecond("totp"); setCode(""); setError(""); }}>
-                    Use authenticator app
-                  </button>
-                )}
-                {secondMethods.includes("totp") && second !== "backup" && (
-                  <button type="button" className="auth-pro__hint-link" onClick={() => { setSecond("backup"); setCode(""); setError(""); }}>
-                    Use a backup code
-                  </button>
-                )}
-              </div>
-            </form>
+            </div>
           )}
 
           {step === "password" && (
@@ -720,20 +630,18 @@ export function AuthScreen({ initialMode }: { initialMode: AuthMode }) {
                   </div>
                 )}
                 <div className="auth-field">
-                  <label className="auth-label" htmlFor={`${ids}-username`}>
-                    {provider === null ? "Email or username" : usesEmail ? "Email" : "Username"}
-                  </label>
+                  <label className="auth-label" htmlFor={`${ids}-username`}>Email</label>
                   <input
                     id={`${ids}-username`}
                     className="auth-input"
-                    type={usesEmail ? "email" : "text"}
-                    inputMode={usesEmail ? "email" : undefined}
-                    autoComplete={usesEmail ? "email" : "username"}
+                    type="email"
+                    inputMode="email"
+                    autoComplete="email"
                     autoCapitalize="none"
                     spellCheck={false}
                     autoFocus
                     required
-                    placeholder={usesEmail ? "name@company.com" : undefined}
+                    placeholder="name@company.com"
                     value={email}
                     onChange={(event) => setEmail(event.target.value)}
                   />
@@ -744,9 +652,10 @@ export function AuthScreen({ initialMode }: { initialMode: AuthMode }) {
                   value={password}
                   onChange={setPassword}
                   autoComplete={isSignup ? "new-password" : "current-password"}
-                  hint={isSignup ? `At least ${usesEmail ? 10 : 8} characters.` : undefined}
-                  aside={!isSignup && usesEmail ? (
-                    <button type="button" className="auth-pro__hint-link" onClick={() => setForgot((value) => !value)} aria-expanded={forgot}>
+                  hint={isSignup ? `At least ${MIN_PASSWORD} characters.` : undefined}
+                  meter={isSignup}
+                  aside={!isSignup ? (
+                    <button type="button" className="auth-pro__hint-link" onClick={openForgot} aria-expanded={resetByEmail ? undefined : forgot}>
                       Forgot password?
                     </button>
                   ) : undefined}
@@ -759,14 +668,9 @@ export function AuthScreen({ initialMode }: { initialMode: AuthMode }) {
                   {!busy && <ArrowRight size={16} />}
                 </button>
               </form>
-              {emailCode && (
-                <button type="button" className="auth-pro__hint-link auth-x__center" onClick={() => go("email")}>
-                  Email me a code instead
-                </button>
-              )}
               <p className="auth-pro__help">
                 {!canSignUp
-                  ? usesEmail ? "No account yet? Ask your administrator for an invite link." : "Need access? Ask your administrator for an account."
+                  ? "No account yet? Ask your administrator for an invite link."
                   : isSignup
                     ? <>Already have an account? <button type="button" onClick={() => switchMode("signin")}>Sign in</button></>
                     : <>New here? <button type="button" onClick={() => switchMode("signup")}>Create an account</button></>}

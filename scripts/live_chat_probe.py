@@ -1,18 +1,21 @@
-"""Live probe: log in, ask questions through /api/chat and validate the
-OpenUI Lang the backend streams.
+"""Live probe: ask questions through /api/chat and validate the OpenUI Lang
+the backend streams.
 
 Requires MongoDB, OPENROUTER_API_KEY and the frontend node_modules (for the
-official parser). Creates and removes a temporary user.
+official parser). Creates and removes a temporary account and a personal API
+key for it (sign-in itself belongs to the auth service and is not needed here).
 
     python -m scripts.live_chat_probe "question one" "question two"
 
 Writes each answer to logs/probe_<n>.openui.txt and prints a JSON summary.
 """
 
+import hashlib
 import json
+import secrets
 import sys
 import time
-import secrets
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -20,12 +23,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from fastapi.testclient import TestClient  # noqa: E402
 
 import backend.main as main  # noqa: E402
-from backend.auth import create_user, users  # noqa: E402
+from backend.auth import API_KEY_PREFIX, api_keys, users  # noqa: E402
 from backend.openui_validator import validate  # noqa: E402
 from backend.threads import threads  # noqa: E402
 
-# Throwaway account: random password per run, deleted again in ``finally``.
-USER, PASSWORD = "probe_tmp", secrets.token_urlsafe(24)
+# Throwaway account: random API key per run, deleted again in ``finally``.
+USER = "probe_tmp@example.invalid"
+KEY = API_KEY_PREFIX + secrets.token_urlsafe(32)
 DEFAULT_QUESTIONS = [
     "Which deployment type has the highest average annual HR technology spend?",
     "Show total annual HR tech spend by country for the top 5 countries",
@@ -66,10 +70,16 @@ def ask(client, question):
 
 def main_probe(questions):
     users.delete_many({"username": USER})
-    create_user(USER, PASSWORD)
-    client = TestClient(main.app)
+    api_keys.delete_many({"username": USER})
+    now = datetime.now(timezone.utc)
+    users.insert_one({"username": USER, "email": USER, "display_name": "Probe", "role": "user",
+                      "plan": "team", "disabled": False, "created_at": now})
+    api_keys.insert_one({"_id": f"probe-{now.timestamp()}", "username": USER, "name": "probe",
+                         "key_hash": hashlib.sha256(KEY.encode("utf-8")).hexdigest(), "prefix": KEY[:7],
+                         "suffix": KEY[-4:], "created_at": now, "last_used_at": None, "revoked_at": None})
+    client = TestClient(main.app, headers={"Authorization": f"Bearer {KEY}"})
     try:
-        assert client.post("/api/auth/login", json={"username": USER, "password": PASSWORD}).status_code == 200
+        assert client.get("/api/threads/get").status_code == 200
         out_dir = Path("logs")
         out_dir.mkdir(exist_ok=True)
         summary = []
@@ -94,6 +104,7 @@ def main_probe(questions):
         print(json.dumps({"results": summary, "metrics": main.metrics_snapshot()}, indent=2))
     finally:
         threads.delete_many({"username": USER})
+        api_keys.delete_many({"username": USER})
         users.delete_many({"username": USER})
 
 

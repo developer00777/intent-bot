@@ -70,12 +70,12 @@ async function acceptInvite(name, role, email, password) {
 let adminCookie;
 
 test("first admin: invite link -> own email and password -> signed in", async () => {
-  const invite = await app.onboarding.createInvite({ name: "Admin One", role: "admin", createdBy: "server-shell" });
+  const invite = await app.onboarding.createInvite({ name: "Admin One", role: "manager", createdBy: "server-shell" });
   assert.match(invite.url, /^http:\/\/localhost:3999\/invite#[A-Za-z0-9_-]{43}$/);
 
   const inspect = await call("/api/auth/onboarding/invite", { method: "POST", body: { token: tokenOf(invite.url) } });
   assert.equal(inspect.status, 200);
-  assert.deepEqual((await inspect.json()).role, "admin");
+  assert.deepEqual((await inspect.json()).role, "manager");
 
   const accept = await call("/api/auth/onboarding/accept", {
     method: "POST",
@@ -89,12 +89,12 @@ test("first admin: invite link -> own email and password -> signed in", async ()
   assert.equal(session.status, 200);
   const data = await session.json();
   assert.equal(data.user.email, "admin.one@example.com");
-  assert.equal(data.user.role, "admin");
+  assert.equal(data.user.role, "manager");
   assert.equal(data.user.name, "Admin One");
 });
 
 test("an invite link works only once", async () => {
-  const { invite, response } = await acceptInvite("Once", "analyst", "once@example.com", "a-long-password-2");
+  const { invite, response } = await acceptInvite("Once", "user", "once@example.com", "a-long-password-2");
   assert.equal(response.status, 200);
   const again = await call("/api/auth/onboarding/accept", {
     method: "POST",
@@ -104,7 +104,7 @@ test("an invite link works only once", async () => {
 });
 
 test("invite to an email that already has an account is refused and the link stays usable", async () => {
-  const invite = await app.onboarding.createInvite({ name: "Dup", role: "analyst", createdBy: "test" });
+  const invite = await app.onboarding.createInvite({ name: "Dup", role: "user", createdBy: "test" });
   const dup = await call("/api/auth/onboarding/accept", {
     method: "POST",
     body: { token: tokenOf(invite.url), email: "once@example.com", password: "a-long-password-3" },
@@ -118,7 +118,7 @@ test("invite to an email that already has an account is refused and the link sta
 });
 
 test("weak password, bad email, foreign origin and bad token are refused", async () => {
-  const invite = await app.onboarding.createInvite({ name: "V", role: "analyst", createdBy: "test" });
+  const invite = await app.onboarding.createInvite({ name: "V", role: "user", createdBy: "test" });
   const token = tokenOf(invite.url);
   const weak = await call("/api/auth/onboarding/accept", { method: "POST", body: { token, email: "v@example.com", password: "short" } });
   assert.equal(weak.status, 422);
@@ -133,7 +133,7 @@ test("weak password, bad email, foreign origin and bad token are refused", async
 });
 
 test("expired invite is refused", async () => {
-  const invite = await app.onboarding.createInvite({ name: "Late", role: "analyst", createdBy: "test" });
+  const invite = await app.onboarding.createInvite({ name: "Late", role: "user", createdBy: "test" });
   await app.db.collection("qc_invitations").updateOne({ name: "Late" }, { $set: { expires_at: new Date(Date.now() - 1000) } });
   const response = await call("/api/auth/onboarding/accept", {
     method: "POST", body: { token: tokenOf(invite.url), email: "late@example.com", password: "a-long-password-5" },
@@ -169,7 +169,7 @@ test("sign in, sign out, wrong password", async () => {
 });
 
 test("account locks after repeated failures from different addresses", async () => {
-  await acceptInvite("Lock", "analyst", "lock@example.com", "a-long-password-7");
+  await acceptInvite("Lock", "user", "lock@example.com", "a-long-password-7");
   for (let i = 0; i < config.loginMaxFailures; i += 1) {
     await call("/api/auth/sign-in/email", { method: "POST", body: { email: "lock@example.com", password: "nope-nope-nope" } });
   }
@@ -185,7 +185,7 @@ test("internal endpoints need the shared secret", async () => {
 });
 
 test("admin: invites, roles, ban, sessions, reset link; non-admin is refused", async () => {
-  const created = await call("/internal/invites", { method: "POST", cookie: adminCookie, internal: true, body: { name: "Manager M", role: "manager" } });
+  const created = await call("/internal/invites", { method: "POST", cookie: adminCookie, internal: true, body: { name: "Manager M", role: "admin" } });
   assert.equal(created.status, 201);
   const invite = await created.json();
   const listed = await (await call("/internal/invites", { cookie: adminCookie, internal: true })).json();
@@ -196,9 +196,9 @@ test("admin: invites, roles, ban, sessions, reset link; non-admin is refused", a
   });
   const managerCookie = cookieFrom(accept);
   const managerSession = await (await call("/internal/session", { cookie: managerCookie, internal: true })).json();
-  assert.equal(managerSession.user.role, "manager");
+  assert.equal(managerSession.user.role, "admin");
 
-  // Managers may list but not change anything.
+  // An admin may list people but not hand out the admin role.
   assert.equal((await call("/internal/users", { cookie: managerCookie, internal: true })).status, 200);
   const denied = await call("/internal/users/role", {
     method: "POST", cookie: managerCookie, internal: true, body: { email: "once@example.com", role: "admin" },
@@ -209,10 +209,10 @@ test("admin: invites, roles, ban, sessions, reset link; non-admin is refused", a
   assert.ok(users.users.some((u) => u.email === "manager@example.com"));
 
   const role = await call("/internal/users/role", {
-    method: "POST", cookie: adminCookie, internal: true, body: { email: "manager@example.com", role: "analyst" },
+    method: "POST", cookie: adminCookie, internal: true, body: { email: "manager@example.com", role: "user" },
   });
   assert.equal(role.status, 200);
-  assert.equal((await (await call("/internal/session", { cookie: managerCookie, internal: true })).json()).user.role, "analyst");
+  assert.equal((await (await call("/internal/session", { cookie: managerCookie, internal: true })).json()).user.role, "user");
 
   const ban = await call("/internal/users/ban", { method: "POST", cookie: adminCookie, internal: true, body: { email: "manager@example.com" } });
   assert.equal(ban.status, 200);

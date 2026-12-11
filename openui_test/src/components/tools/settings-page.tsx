@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, type FormEvent } from "react";
+import { useState, type FormEvent } from "react";
 import {
   BarChart3,
   Check,
@@ -21,7 +21,8 @@ import {
 
 import { SecurityTab } from "@/components/tools/security-settings";
 import { LoadState, ToolPage, useApi } from "@/components/tools/shared";
-import { authFetch, errorMessage, fetchAuthConfig, logout, type SessionUser } from "@/lib/api";
+import { authFetch, errorMessage, logout, roleLabel, type SessionUser } from "@/lib/api";
+import { analyticsEnabled, analyticsOptedOut, setAnalyticsOptOut } from "@/lib/analytics";
 import { formatValue } from "@/lib/geo";
 
 type Plan = {
@@ -119,6 +120,7 @@ function GeneralTab({
     { id: "dark", label: "Dark", icon: <Moon size={14} /> },
     { id: "system", label: "System", icon: <Monitor size={14} /> },
   ];
+  const [shareUsage, setShareUsage] = useState(() => !analyticsOptedOut());
   return (
     <section className="qc-set-card">
       <Row title="Appearance" hint="Applies to this browser.">
@@ -149,6 +151,18 @@ function GeneralTab({
       <Row title="Data access" hint="Answers are read-only queries against your MongoDB. Personal data is masked.">
         <span className="qc-pill"><ShieldCheck size={12} />&nbsp;Read-only</span>
       </Row>
+      {analyticsEnabled() && (
+        <Row title="Usage analytics"
+             hint="Helps improve the product: which pages and features are used. Never your questions, answers, files, name or email. Applies to this browser.">
+          <label className="qc-switch">
+            <input type="checkbox" checked={shareUsage} onChange={(event) => {
+              setShareUsage(event.target.checked);
+              setAnalyticsOptOut(!event.target.checked);
+            }} />
+            <span>{shareUsage ? "On" : "Off"}</span>
+          </label>
+        </Row>
+      )}
     </section>
   );
 }
@@ -225,7 +239,7 @@ function AccountTab({ data, onRenamed }: { data: Overview; onRenamed: (name: str
             <strong>{data.profile.display_name}</strong>
             <span>
               {data.profile.username.includes("@") ? data.profile.username : `@${data.profile.username}`} ·{" "}
-              {data.profile.role === "admin" ? "Administrator" : data.profile.role === "manager" ? "Manager" : "Analyst"} · member since{" "}
+              {roleLabel(data.profile.role)} · member since{" "}
               {dateText(data.profile.created_at)}
             </span>
           </div>
@@ -586,13 +600,7 @@ export function SettingsPage({
 }) {
   const [tab, setTab] = useState<TabId>("general");
   const { data, error, loading, reload } = useApi<Overview>("/api/account/overview");
-  // MFA and passkeys exist only with Better Auth accounts.
-  const [hasSecurity, setHasSecurity] = useState(false);
-  useEffect(() => {
-    let live = true;
-    fetchAuthConfig().then((config) => { if (live) setHasSecurity(config.provider === "better_auth"); }).catch(() => {});
-    return () => { live = false; };
-  }, []);
+  const hasSecurity = true; // password, sign-in methods, devices, MFA and passkeys (Better Auth)
 
   return (
     <ToolPage icon={<Settings2 size={13} />} eyebrow="Settings" title="Settings" description="Your preferences, account, security, plan and API access.">

@@ -1,3 +1,5 @@
+import { resetAnalytics, track } from "@/lib/analytics";
+
 /**
  * fetch wrapper for calls to the FastAPI backend (via the /api rewrite).
  * A 401 means the session expired or was revoked: go back to the login page.
@@ -10,35 +12,58 @@ export const authFetch: typeof fetch = async (input, init) => {
   return response;
 };
 
+export type Role = "user" | "admin" | "manager";
+
 export type SessionUser = {
-  /** Stable account key: the email address with Better Auth, the username otherwise. */
+  /** Stable account key: the person's email address. */
   username: string;
   email?: string;
   display_name: string;
-  role: string;
+  role: Role | string;
+  role_label?: string;
+  /** What this person may do ("resource:action"), decided by the server.
+   * Used here only to hide what the server would refuse anyway. */
+  permissions?: string[];
   plan?: string;
   session_expires_at?: string;
 };
 
-export type AuthProvider = "better_auth" | "local";
-export type AuthConfig = { provider: AuthProvider; signup_enabled: boolean };
+export const ROLE_LABELS: Record<string, string> = {
+  user: "User",
+  admin: "Admin",
+  manager: "Manager",
+};
 
-/** Which sign-in the backend uses. Public; cached for the page's lifetime. */
-let authConfigPromise: Promise<AuthConfig> | null = null;
-export function fetchAuthConfig(): Promise<AuthConfig> {
-  if (!authConfigPromise) {
-    authConfigPromise = fetch("/api/session/config", { credentials: "same-origin" })
-      .then((response) => (response.ok ? response.json() : Promise.reject(new Error(`HTTP ${response.status}`))))
-      .then((config: Partial<AuthConfig>): AuthConfig => ({
-        provider: config.provider === "better_auth" ? "better_auth" : "local",
-        signup_enabled: Boolean(config.signup_enabled),
-      }))
-      .catch((error: unknown) => {
-        authConfigPromise = null; // retry next time (backend may be waking up)
-        throw error;
-      });
-  }
-  return authConfigPromise;
+export function roleLabel(role: string | undefined | null): string {
+  return (role && ROLE_LABELS[role]) || "User";
+}
+
+/** Does the signed-in person hold this permission? The server checks again on every call. */
+export function can(user: Pick<SessionUser, "permissions"> | null | undefined, permission: string): boolean {
+  return Boolean(user?.permissions?.includes(permission));
+}
+
+/** What the sign-in page offers (asked from the auth service; public). */
+export type AuthOptions = {
+  providers: string[];
+  self_signup: boolean;
+  passkeys: boolean;
+  /** "Forgot password?" sends a reset link by email. */
+  password_reset: boolean;
+  /** A new address must be confirmed (emailed link) before the first password sign-in. */
+  email_verification: boolean;
+};
+
+export async function fetchAuthOptions(): Promise<AuthOptions> {
+  const response = await fetch("/api/auth/onboarding/providers", { cache: "no-store" });
+  const data = (response.ok ? await response.json() : {}) as Partial<AuthOptions>;
+  return {
+    providers: data.providers ?? [],
+    self_signup: Boolean(data.self_signup),
+    passkeys: Boolean(data.passkeys),
+    password_reset: Boolean(data.password_reset),
+    email_verification: Boolean(data.email_verification),
+  };
 }
 
 export async function fetchCurrentUser(): Promise<SessionUser | null> {
@@ -66,9 +91,10 @@ export function clearLocalPreferences(): void {
 }
 
 export async function logout(): Promise<void> {
+  track("logout");
+  resetAnalytics();
   try {
-    const { provider } = await fetchAuthConfig().catch(() => ({ provider: "local" as AuthProvider }));
-    await fetch(provider === "better_auth" ? "/api/auth/sign-out" : "/api/auth/logout", {
+    await fetch("/api/auth/sign-out", {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },

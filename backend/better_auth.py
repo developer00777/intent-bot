@@ -1,5 +1,4 @@
-"""Bridge to the Better Auth service (``auth-service/``), used when
-``AUTH_PROVIDER=better_auth``.
+"""Bridge to the Better Auth service (``auth-service/``), the only sign-in system.
 
 How a request is authenticated:
 
@@ -26,26 +25,15 @@ from datetime import datetime, timezone
 import httpx
 from fastapi import HTTPException
 
+from backend import permissions
 from backend.config import settings
 
 logger = logging.getLogger(__name__)
 
 COOKIE_NAMES = ("__Secure-intentbot.session_token", "intentbot.session_token")
-ROLES = ("analyst", "manager", "admin")
-
 _cache = {}
 _cache_lock = threading.Lock()
 _client = httpx.Client(timeout=httpx.Timeout(8.0, connect=3.0))
-
-
-def enabled():
-    return settings.auth_provider == "better_auth"
-
-
-def provider():
-    """The sign-in system actually in use (any other AUTH_PROVIDER value means local)."""
-
-    return "better_auth" if enabled() else "local"
 
 
 def session_cookie_header(request):
@@ -148,7 +136,7 @@ def _mirror(user, users_collection):
 
     now = datetime.now(timezone.utc)
     email = user["email"].strip().lower()
-    role = user.get("role") if user.get("role") in ROLES else "analyst"
+    role = permissions.normalize_role(user.get("role"))
     users_collection.update_one(
         {"username": email},
         {
@@ -159,13 +147,36 @@ def _mirror(user, users_collection):
                 "role": role,
                 "disabled": bool(user.get("banned")),
                 "last_seen": now,
-                "auth_provider": "better_auth",
+                "email_verified": bool(user.get("email_verified")),
             },
             "$setOnInsert": {"username": email, "created_at": now},
         },
         upsert=True,
     )
     return users_collection.find_one({"username": email}, {"password_hash": 0}) or {}
+
+
+def build_user(record, auth_kind, **extra):
+    """The user dict every route receives, built from an ``app_users`` record.
+
+    ``permissions`` is the account's effective set: its role, plus the
+    per-person grants a manager added, minus the denies.
+    """
+
+    role = permissions.normalize_role(record.get("role"))
+    grants = permissions.clean_overrides(record.get("perm_grants"), grantable_only=True)
+    denies = permissions.clean_overrides(record.get("perm_denies"))
+    return {
+        "username": record["username"],
+        "email": record.get("email") or record["username"],
+        "display_name": record.get("display_name") or record["username"],
+        "role": role,
+        "role_label": permissions.ROLE_LABELS[role],
+        "plan": record.get("plan") or settings.default_plan,
+        "permissions": sorted(permissions.effective(role, grants, denies)),
+        "auth": auth_kind,
+        **extra,
+    }
 
 
 def resolve(request, users_collection):
@@ -191,17 +202,12 @@ def resolve(request, users_collection):
         return None
 
     record = _mirror(body["user"], users_collection)
-    user = {
-        "username": record["username"],
-        "email": record["username"],
-        "display_name": record.get("display_name") or record["username"],
-        "role": record.get("role", "analyst"),
-        "plan": record.get("plan") or settings.default_plan,
-        "session_expires_at": body.get("session", {}).get("expires_at"),
-        "auth": "session",
-    }
-    with _cache_lock:
-        if len(_cache) > 5000:  # bound memory; entries are only 10 s anyway
-            _cache.clear()
-        _cache[key] = (now + max(1, settings.auth_session_cache_seconds), user)
+    user = build_user(record, "session", session_expires_at=body.get("session", {}).get("expires_at"),
+                      email_verified=bool(body["user"].get("email_verified")))
+    ttl = settings.auth_session_cache_seconds
+    if ttl > 0:
+        with _cache_lock:
+            if len(_cache) > 5000:  # bound memory; entries are only seconds old anyway
+                _cache.clear()
+            _cache[key] = (now + ttl, user)
     return dict(user)

@@ -41,6 +41,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from backend import projects as project_store
+from backend import permissions
 from backend.admin import _audit
 from backend.auth import require_user
 from backend.data_catalog import _MONEY_FIELD, can_manage, datasets, parse_amount
@@ -238,7 +239,7 @@ def _rows_out(raw_rows, mask):
 # --------------------------------------------------
 
 @router.get("/datasets")
-def list_datasets(user=Depends(require_user)):
+def list_datasets(user=Depends(permissions.require("datasets:read"))):
     allowed = project_store.allowed_collections(user)
     meta = {doc["name"]: doc for doc in datasets.find({"name": {"$in": sorted(allowed)}})}
     tagging = project_store.tags_by_collection()
@@ -314,7 +315,7 @@ def _number(value):
 
 
 @router.get("/{name}/profile")
-def profile(name: str, user=Depends(require_user)):
+def profile(name: str, user=Depends(permissions.require("datasets:read"))):
     doc, can_edit = _access(user, name)
     columns = _columns(name, doc)
     collection = read_db[name]
@@ -417,7 +418,7 @@ def export(
     q: str | None = Query(None, max_length=200),
     filters: str | None = Query(None, max_length=8000),
     columns: str | None = Query(None, max_length=8000),
-    user=Depends(require_user),
+    user=Depends(permissions.require("exports:create")),
 ):
     doc, can_edit = _access(user, name)
     all_columns = _columns(name, doc)
@@ -539,7 +540,7 @@ def _apply(name, oid, column, value, twins):
 
 
 @router.patch("/{name}/rows/{row_id}")
-def edit_cell(name: str, row_id: str, payload: CellEdit, user=Depends(require_user)):
+def edit_cell(name: str, row_id: str, payload: CellEdit, user=Depends(permissions.require("datasets:update"))):
     doc, can_edit = _access(user, name)
     if not doc:
         raise _bad("read_only", "Built-in datasets are read-only. Upload a copy to edit it.", 403)
@@ -580,7 +581,7 @@ def _edit_out(item):
 
 
 @router.get("/{name}/history")
-def history(name: str, limit: int = Query(50, ge=1, le=200), user=Depends(require_user)):
+def history(name: str, limit: int = Query(50, ge=1, le=200), user=Depends(permissions.require("datasets:read"))):
     _, can_edit = _access(user, name)
     if not can_edit:
         return {"edits": []}
@@ -592,7 +593,7 @@ class UndoRequest(BaseModel):
 
 
 @router.post("/{name}/undo")
-def undo(name: str, payload: UndoRequest | None = None, user=Depends(require_user)):
+def undo(name: str, payload: UndoRequest | None = None, user=Depends(permissions.require("datasets:update"))):
     doc, can_edit = _access(user, name)
     if not doc or not can_edit:
         raise _bad("forbidden", "Only the owner or an administrator can undo edits.", 403)

@@ -5,7 +5,8 @@ import io
 import pytest
 
 from backend import admin, data_catalog, projects
-from backend.auth import create_user, sessions, users
+from backend.auth import users
+from tests.authkit import create_user, sessions
 from backend.db import db
 
 CSV = b"Region,Units\nNorth,10\nSouth,7\n"
@@ -19,7 +20,7 @@ def _file(name="Team Sales.csv"):
 
 @pytest.fixture()
 def people(app_client, user):
-    for who, role in ((OTHER, "analyst"), (BOSS, "admin")):
+    for who, role in ((OTHER, "user"), (BOSS, "admin")):
         users.delete_many({"username": who["username"]})
         create_user(who["username"], who["password"], who["username"], role=role)
     yield
@@ -54,7 +55,7 @@ def test_analyst_upload_is_private_until_shared(app_client, user, people):
 
     login(app_client, OTHER)
     assert "team_sales" not in visible(app_client)
-    assert "team_sales" not in projects.allowed_collections({"username": OTHER["username"], "role": "analyst"})
+    assert "team_sales" not in projects.allowed_collections({"username": OTHER["username"], "role": "user"})
     # Not even its existence leaks.
     assert app_client.delete("/api/catalog/team_sales").status_code == 404
 

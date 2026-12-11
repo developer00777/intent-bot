@@ -35,8 +35,8 @@ from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from backend.admin import _audit, require_admin
-from backend.auth import require_user
+from backend import permissions
+from backend.admin import _audit
 from backend.db import business_collection_names, db, invalidate_project_cache
 from backend.schema_discovery import clear_schema_cache
 
@@ -112,13 +112,43 @@ def bootstrap_defaults():
 # --------------------------------------------------
 
 def is_admin(user):
-    return bool(user) and user.get("role") == "admin"
+    """Full control of every dataset (the admin and manager roles)."""
+
+    return bool(user) and permissions.has(user, "datasets:manage")
+
+
+def is_curator(user):
+    """May manage projects and the datasets inside them (data managers and up)."""
+
+    return bool(user) and permissions.has_any(user, "datasets:manage", "projects:manage", "projects:update")
+
+
+def can_manage_dataset(user, dataset_doc):
+    """May ``user`` replace, append to, edit, share or delete this uploaded dataset?
+
+    * ``datasets:manage``: every dataset;
+    * the uploader, while they still hold ``datasets:update``;
+    * ``datasets:curate``: datasets that are no longer private (shared with
+      everyone, or placed in a project). Someone else's private upload stays theirs.
+    """
+
+    if not user or not dataset_doc:
+        return False
+    if permissions.has(user, "datasets:manage"):
+        return True
+    if dataset_doc.get("uploaded_by") == user.get("username"):
+        return permissions.has(user, "datasets:update")
+    if permissions.has(user, "datasets:curate"):
+        if dataset_doc.get("visibility", "everyone") != "private":
+            return True
+        return bool(projects.find_one({"datasets": dataset_doc.get("name")}, {"_id": 1}))
+    return False
 
 
 def can_use(user, project):
     """May ``user`` read this project's data? (ignores the ON/OFF switch)."""
 
-    if is_admin(user):
+    if is_curator(user):
         return True
     if project.get("access", "everyone") == "everyone":
         return True
@@ -240,7 +270,7 @@ def _public(project, user, uploads=None, meta=None, threads=0):
         "dataset_count": len(project.get("datasets") or []),
         "threads": threads,
     }
-    if is_admin(user):
+    if is_curator(user):
         base.update({
             "access": project.get("access", "everyone"),
             "members": project.get("members") or [],
@@ -266,9 +296,9 @@ def _thread_counts(username):
 # --------------------------------------------------
 
 @router.get("")
-def list_projects(user=Depends(require_user)):
+def list_projects(user=Depends(permissions.require("projects:read"))):
     counts = _thread_counts(user["username"])
-    admin = is_admin(user)
+    admin = is_curator(user)
     docs = list(projects.find({}).sort("name", 1))
     uploads = {d["name"]: d for d in db["app_datasets"].find({}, {"_id": 0})}
     meta = {d["_id"]: d for d in catalog_meta.find({})}
@@ -337,8 +367,11 @@ def _check_access(access):
         raise _bad("bad_request", "access must be 'everyone' or 'members'.")
 
 
-def _check_datasets(names):
+def _check_datasets(names, actor=None):
     every = set(business_collection_names(include_disabled=True, scoped=False))
+    if actor is not None and not is_admin(actor):
+        # Someone else's private upload is not theirs to place in a project.
+        every -= private_datasets_of_others(actor)
     missing = [n for n in names if n not in every]
     if missing:
         raise _bad("unknown_dataset", f"Unknown dataset(s): {', '.join(missing)}.")
@@ -360,7 +393,7 @@ def _changed():
 def assign(project_id, names, admin=None):
     """Move datasets into a project (a dataset lives in one project only)."""
 
-    names = _check_datasets(names)
+    names = _check_datasets(names, admin)
     projects.update_many({"_id": {"$ne": project_id}}, {"$pull": {"datasets": {"$in": names}}})
     projects.update_one({"_id": project_id}, {"$addToSet": {"datasets": {"$each": names}},
                                               "$set": {"updated_at": _now()}})
@@ -370,7 +403,7 @@ def assign(project_id, names, admin=None):
 
 
 @router.post("", status_code=201)
-def create_project(payload: NewProject, admin=Depends(require_admin)):
+def create_project(payload: NewProject, admin=Depends(permissions.require("projects:create", session_only=True))):
     _check_access(payload.access)
     now = _now()
     doc = {
@@ -389,14 +422,15 @@ def create_project(payload: NewProject, admin=Depends(require_admin)):
     }
     projects.insert_one(doc)
     if payload.datasets:
-        assign(doc["_id"], payload.datasets)
+        permissions.check(admin, "projects:manage")
+        assign(doc["_id"], _check_datasets(payload.datasets, admin))
     _changed()
     _audit(admin, "project.create", doc["_id"], {"name": doc["name"], "datasets": payload.datasets})
     return _public(_get(doc["_id"]), admin, {}, {})
 
 
 @router.patch("/{project_id}")
-def update_project(project_id: str, payload: ProjectPatch, admin=Depends(require_admin)):
+def update_project(project_id: str, payload: ProjectPatch, admin=Depends(permissions.require("projects:update", session_only=True))):
     _get(project_id)
     changes = payload.model_dump(exclude_none=True)
     if "access" in changes:
@@ -419,7 +453,7 @@ def update_project(project_id: str, payload: ProjectPatch, admin=Depends(require
 
 
 @router.delete("/{project_id}")
-def delete_project(project_id: str, admin=Depends(require_admin)):
+def delete_project(project_id: str, admin=Depends(permissions.require("projects:delete", session_only=True))):
     project = _get(project_id)
     projects.delete_one({"_id": project_id})
     db["chat_threads"].update_many({"project": project_id}, {"$unset": {"project": ""}})
@@ -429,8 +463,11 @@ def delete_project(project_id: str, admin=Depends(require_admin)):
 
 
 @router.put("/{project_id}/datasets")
-def set_datasets(project_id: str, payload: DatasetList, admin=Depends(require_admin)):
+def set_datasets(project_id: str, payload: DatasetList, admin=Depends(permissions.require("projects:manage", session_only=True))):
     project = _get(project_id)
+    # Datasets already in the project may stay; newly added ones must be the actor's to place.
+    current = set(project.get("datasets") or [])
+    _check_datasets([n for n in payload.datasets if n not in current], admin)
     names = _check_datasets(payload.datasets)
     projects.update_many({"_id": {"$ne": project_id}}, {"$pull": {"datasets": {"$in": names}}})
     projects.update_one({"_id": project_id}, {"$set": {"datasets": names, "updated_at": _now()}})
@@ -440,14 +477,14 @@ def set_datasets(project_id: str, payload: DatasetList, admin=Depends(require_ad
 
 
 @router.post("/{project_id}/datasets/{name}")
-def add_dataset(project_id: str, name: str, admin=Depends(require_admin)):
+def add_dataset(project_id: str, name: str, admin=Depends(permissions.require("projects:manage", session_only=True))):
     _get(project_id)
     assign(project_id, [name], admin)
     return {"id": project_id, "datasets": _get(project_id).get("datasets")}
 
 
 @router.delete("/{project_id}/datasets/{name}")
-def remove_dataset(project_id: str, name: str, admin=Depends(require_admin)):
+def remove_dataset(project_id: str, name: str, admin=Depends(permissions.require("projects:manage", session_only=True))):
     _get(project_id)
     projects.update_one({"_id": project_id}, {"$pull": {"datasets": name}, "$set": {"updated_at": _now()}})
     _changed()
@@ -456,7 +493,7 @@ def remove_dataset(project_id: str, name: str, admin=Depends(require_admin)):
 
 
 @router.get("/{project_id}/threads")
-def project_threads(project_id: str, user=Depends(require_user)):
+def project_threads(project_id: str, user=Depends(permissions.require("projects:read"))):
     project = projects.find_one({"_id": project_id})
     if not project or not can_use(user, project):
         raise _bad("project_not_found", "That project does not exist or you do not have access to it.", 404)
@@ -474,11 +511,12 @@ class MetaPatch(BaseModel):
 
 
 @meta_router.patch("/{name}")
-def update_meta(name: str, payload: MetaPatch, admin=Depends(require_user)):
+def update_meta(name: str, payload: MetaPatch, admin=Depends(permissions.require("datasets:read"))):
     """Tags and labels: administrators, or the person who uploaded the dataset."""
 
     _check_datasets([name])
-    if not is_admin(admin) and not db["app_datasets"].find_one({"name": name, "uploaded_by": admin["username"]}):
+    upload = db["app_datasets"].find_one({"name": name})
+    if not (can_manage_dataset(admin, upload) if upload else is_admin(admin)):
         raise _bad("forbidden", "Only the person who uploaded this dataset (or an administrator) can change it.", 403)
     changes = payload.model_dump(exclude_none=True)
     if "tags" in changes:

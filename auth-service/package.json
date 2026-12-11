@@ -11,13 +11,14 @@
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
     "invite-admin": "node scripts/invite-admin.js",
+    "bootstrap-manager": "node scripts/bootstrap-manager.js",
     "test": "node --test --test-concurrency=1 test/*.test.js"
   },
   "dependencies": {
     "@better-auth/mongo-adapter": "1.7.29",
     "@better-auth/passkey": "1.7.29",
     "better-auth": "1.7.29",
-    "mongodb": "7.1.1",
+    "mongodb": "7.10.0",
     "nodemailer": "10.6.3"
   }
 }

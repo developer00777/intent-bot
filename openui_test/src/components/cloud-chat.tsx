@@ -8,6 +8,7 @@ import {
   fetchLLM,
   identityMessageFormat,
   restStorage,
+  useNav,
   useSystemThemeMode,
   type ModelOption,
   type PromptTemplate,
@@ -18,13 +19,11 @@ import { openuiChatLibrary } from "@openuidev/react-ui/genui-lib";
 import { dataInsightsRenderer, geoMapRenderer, opportunitiesRenderer, visualAnalysisRenderer } from "@/components/analysis-renderers";
 import { reportRenderer } from "@/components/report-artifact";
 import { webResearchRenderer } from "@/components/research-card";
-import { AutoInsightsPage } from "@/components/tools/auto-insights-page";
-import { MonitorsPage } from "@/components/tools/monitors-page";
-import { OpportunitiesPage } from "@/components/tools/opportunities-page";
+import { InsightsHub } from "@/components/tools/insights-hub";
 import { QueryableAssistantMessage } from "@/components/assistant-message";
 import { renderSidebar, SettingsButton, TOOL_ROUTES } from "@/components/app-sidebar";
 import { artifactRenderers as queryRenderers } from "@/components/query-inspector";
-import { ChatFileDrop } from "@/components/admin-only";
+import { ChatFileDrop, Restricted } from "@/components/admin-only";
 import { AdminPage } from "@/components/tools/admin-page";
 import { AgentMapPage } from "@/components/tools/agent-map-page";
 import { IntegrationsPage } from "@/components/tools/integrations-page";
@@ -32,15 +31,14 @@ import { AgentConnectionsPage } from "@/components/tools/agent-connections-page"
 import { AnalyticsLabPage } from "@/components/tools/analytics-lab-page";
 import { CatalogPage } from "@/components/tools/catalog-page";
 import { DataExplorerPage } from "@/components/tools/data-explorer-page";
-import { GeoExplorerPage } from "@/components/tools/geo-explorer-page";
-import { InsightsPage } from "@/components/tools/project-dashboard";
-import { PromptsPage } from "@/components/tools/prompts-page";
 import { SearchPage } from "@/components/tools/search-page";
 import { SettingsPage } from "@/components/tools/settings-page";
 import { Backdrop } from "@/components/backdrop";
 import { VoiceDock } from "@/components/voice-dock";
 import { useLocalStorage } from "@/lib/use-browser";
-import { authFetch, fetchCurrentUser, logout, type SessionUser } from "@/lib/api";
+import { authFetch, can, fetchCurrentUser, logout, type SessionUser } from "@/lib/api";
+import { identify, track, trackPage } from "@/lib/analytics";
+import { SessionProvider } from "@/lib/session";
 import { artifactStorage } from "@/lib/artifact-storage";
 import { queryableDarkTheme, queryableLightTheme } from "@/lib/theme";
 import { LIST_EVENT } from "@/lib/project";
@@ -85,6 +83,49 @@ function toModelOptions(ids: string[]): ModelOption[] {
   });
 }
 
+/** Sends one analytics event per page change (pages are not in the URL). */
+function NavTracker() {
+  const { path } = useNav();
+  useEffect(() => {
+    trackPage(path);
+  }, [path]);
+  return null;
+}
+
+/**
+ * fetch for the chat stream that also reports, without reading the question
+ * or the answer: a question was sent, how long the answer took, or that it failed.
+ */
+const chatFetch: typeof fetch = async (input, init) => {
+  const started = performance.now();
+  track("chatbot_question_sent", { source: "chat" });
+  let response: Response;
+  try {
+    response = await authFetch(input, init);
+  } catch (failure) {
+    track("chatbot_error", { error_kind: "network" });
+    throw failure;
+  }
+  if (!response.ok || !response.body) {
+    track("chatbot_error", { error_kind: "http", status: response.status });
+    return response;
+  }
+  let failed = false;
+  const decoder = new TextDecoder();
+  const watched = response.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      if (!failed && decoder.decode(chunk, { stream: true }).includes("RUN_ERROR")) failed = true;
+      controller.enqueue(chunk);
+    },
+    flush() {
+      const duration_ms = Math.round(performance.now() - started);
+      if (failed) track("chatbot_error", { error_kind: "run_error", duration_ms });
+      else track("chatbot_response_received", { duration_ms });
+    },
+  }));
+  return new Response(watched, { status: response.status, statusText: response.statusText, headers: response.headers });
+};
+
 /**
  * The one Queryable Chatbot interface: OpenUI's AgentInterface inside the
  * Queryable shell. Messages go to FastAPI (/api/chat, AG-UI stream), threads
@@ -113,6 +154,7 @@ export default function CloudChat() {
       }
       if (cancelled) return;
       setUser(current);
+      void identify(current.username, String(current.role));
 
       const response = await authFetch("/api/models");
       if (!response.ok || cancelled) return;
@@ -144,7 +186,7 @@ export default function CloudChat() {
     if (!user) return;
     let cancelled = false;
     const refresh = async () => {
-      const response = await authFetch("/api/saved-questions/suggestions");
+      const response = await authFetch("/api/suggestions");
       if (!response.ok || cancelled) return;
       const data = (await response.json()) as { groups: { dataset: string; label: string; questions: string[] }[] };
       if (cancelled) return;
@@ -181,7 +223,7 @@ export default function CloudChat() {
         url: "/api/chat",
         streamAdapter: agUIAdapter(),
         messageFormat: identityMessageFormat,
-        fetch: authFetch,
+        fetch: chatFetch,
         // No project on the chat: answers read every active dataset the
         // user may use (the backend applies projects' on/off and access).
         body: selectedModel ? { model: selectedModel } : {},
@@ -232,6 +274,7 @@ export default function CloudChat() {
   );
 
   return (
+    <SessionProvider value={user}>
     <div className="qc-app" data-theme={mode}>
       <Backdrop />
       <div className="qc-interface">
@@ -261,37 +304,32 @@ export default function CloudChat() {
             <AnalyticsLabPage />
           </AgentInterface.Route>
           <AgentInterface.Route path={TOOL_ROUTES.insights}>
-            <InsightsPage />
+            <InsightsHub />
           </AgentInterface.Route>
-          <AgentInterface.Route path={TOOL_ROUTES.opportunities}>
-            <OpportunitiesPage />
-          </AgentInterface.Route>
+          {/* Former sidebar pages: their keys still open the matching Insights tab. */}
           <AgentInterface.Route path={TOOL_ROUTES.autoInsights}>
-            <AutoInsightsPage />
+            <InsightsHub initialTab="automated" />
           </AgentInterface.Route>
           <AgentInterface.Route path={TOOL_ROUTES.monitors}>
-            <MonitorsPage />
+            <InsightsHub initialTab="monitors" />
           </AgentInterface.Route>
           <AgentInterface.Route path={TOOL_ROUTES.geo}>
-            <GeoExplorerPage />
+            <InsightsHub initialTab="maps" />
           </AgentInterface.Route>
           <AgentInterface.Route path={TOOL_ROUTES.catalog}>
-            <CatalogPage isAdmin={user?.role === "admin"} />
-          </AgentInterface.Route>
-          <AgentInterface.Route path={TOOL_ROUTES.prompts}>
-            <PromptsPage />
+            <CatalogPage isAdmin={can(user, "projects:manage")} />
           </AgentInterface.Route>
           <AgentInterface.Route path={TOOL_ROUTES.agents}>
-            <AgentMapPage />
+            <Restricted user={user} permission="agents:read"><AgentMapPage /></Restricted>
           </AgentInterface.Route>
           <AgentInterface.Route path={TOOL_ROUTES.connections}>
-            <AgentConnectionsPage />
+            <Restricted user={user} permission="integrations:manage"><AgentConnectionsPage /></Restricted>
           </AgentInterface.Route>
           <AgentInterface.Route path={TOOL_ROUTES.integrations}>
-            <IntegrationsPage />
+            <Restricted user={user} permission="integrations:read"><IntegrationsPage /></Restricted>
           </AgentInterface.Route>
           <AgentInterface.Route path={TOOL_ROUTES.admin}>
-            <AdminPage isAdmin={user?.role === "admin" || user?.role === "manager"} canManageUsers={user?.role === "admin"} />
+            <Restricted user={user} permission="users:read"><AdminPage /></Restricted>
           </AgentInterface.Route>
           <AgentInterface.Route path={TOOL_ROUTES.settings}>
             <SettingsPage
@@ -323,10 +361,12 @@ export default function CloudChat() {
             promptTemplates={templates}
           />
 
+          <NavTracker />
           <VoiceDock />
-          <ChatFileDrop enabled={Boolean(user)} />
+          <ChatFileDrop enabled={can(user, "datasets:create")} />
         </AgentInterface>
       </div>
     </div>
+    </SessionProvider>
   );
 }

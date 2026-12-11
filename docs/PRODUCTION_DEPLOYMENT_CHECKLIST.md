@@ -15,9 +15,10 @@ Tick each item at go-live. Items marked ⏸ belong to the deferred GitHub / Clou
 
 ## Configuration
 
-- [ ] Backend: `APP_ENV=production`, `AUTH_PROVIDER=better_auth`, `AUTH_SERVICE_URL`, `AUTH_INTERNAL_SECRET`,
-      `MONGODB_URI`, `MONGODB_DB=intentbot_prod_app`, `FRONTEND_URL` (https), `COOKIE_SECURE=true`,
-      `ALLOW_SIGNUP=false`, `SEED_SAMPLE_PROJECTS=false`
+- [ ] Backend: `APP_ENV=production`, `AUTH_SERVICE_URL`, `AUTH_INTERNAL_SECRET`,
+      `MONGODB_URI`, `MONGODB_DB=intentbot_prod_app`, `FRONTEND_URL` (https), `SEED_SAMPLE_PROJECTS=false`
+- [ ] Auth service: `SELF_SIGNUP` decided, working `BREVO_API_KEY` + `MAIL_FROM` (or `SMTP_*` where SMTP is allowed) for "Forgot password?"; `EMAIL_VERIFICATION` off unless wanted; first Manager
+      created with `scripts/invite-admin.js` (never by registering first)
 - [ ] Auth service: `MONGODB_URI`, `MONGODB_AUTH_DB=intentbot_prod_auth`, `MONGODB_APP_DB=intentbot_prod_app`,
       `FRONTEND_URL` (https), both secrets
 - [ ] Frontend build: `BACKEND_URL`, `AUTH_URL` (⏸ Cloudflare build variables)

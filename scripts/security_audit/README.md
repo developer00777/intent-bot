@@ -5,7 +5,7 @@ Local, non-destructive checks used for the security audit in
 
 | Script | What it checks | Needs |
 |---|---|---|
-| `authz_probe.py` | 20 admin-vs-analyst authorization checks (projects, datasets, admin data, feedback, sign-up, lockout, API keys) | Local MongoDB on `localhost:27017` |
+| `authz_probe.py` | Authorization checks across roles (projects, datasets, admin data, feedback, invites, suspension, API keys) | Local MongoDB on `localhost:27017` |
 | `llm_probe.py` | Query validator, PII masking and prompt-injection guard | Nothing (database stubbed) |
 
 Both scripts create dummy accounts and data only in a separate database,

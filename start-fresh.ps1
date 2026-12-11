@@ -6,12 +6,13 @@
   * App data:  MongoDB database "intentbot_app"   (starts empty: no old chats, datasets, prompts)
   * Accounts:  MongoDB database "intentbot_auth"
   * The old development database (queryable_chatbot) is NOT touched; start.ps1 still opens it.
-  * First run: generates secrets into auth-service\.env (git-ignored) and prints the first admin
+  * First run: generates secrets into auth-service\.env (git-ignored) and prints the first Super Admin
     invite link. Open it, type your email, choose a password.
   * Anyone else can "Create account" on the sign-in page (SELF_SIGNUP=true in auth-service\.env);
     each person gets their own empty workspace. Set SELF_SIGNUP=false for invite-only.
-  * Sign-in is email -> 6-digit code (EMAIL_CODE_SIGNIN=true). Until SMTP_* is filled in
-    auth-service\.env, the codes are printed in the "auth" window.
+  * Sign-in is email + password (plus Google when GOOGLE_CLIENT_ID/SECRET are set). Until SMTP_*
+    is filled in auth-service\.env, emailed links (confirm address, forgot password, invites)
+    are printed in the "auth" window.
   Stops whatever runs on ports 3000, 4000 and 8000 first, so the old mode cannot be mixed in.
 #>
 param([string]$Invite = "")
@@ -54,10 +55,8 @@ if (-not (Test-Path $AuthEnv)) {
         "AUTH_INTERNAL_SECRET=$(New-Secret)",
         "# true: anyone can create an account (own empty workspace). false: invite links only.",
         "SELF_SIGNUP=true",
-        "# Sign in like other AI assistants: email -> 6-digit code -> in.",
-        "EMAIL_CODE_SIGNIN=true",
-        "# Fill these to email the codes for real (Gmail: smtp.gmail.com, 587, an App Password).",
-        "# Left empty, each code is printed in the 'auth' window instead.",
+        "# Fill these to email links for real (Gmail: smtp.gmail.com, 587, an App Password).",
+        "# Left empty, each link is printed in the 'auth' window instead.",
         "SMTP_HOST=",
         "SMTP_PORT=587",
         "SMTP_USER=",
@@ -67,7 +66,6 @@ if (-not (Test-Path $AuthEnv)) {
     Write-Host "Created auth-service\.env with new secrets." -ForegroundColor Green
 }
 if (-not (Select-String -Path $AuthEnv -Pattern "^SELF_SIGNUP=" -Quiet)) { Add-Content -Encoding ascii $AuthEnv "SELF_SIGNUP=true" }
-if (-not (Select-String -Path $AuthEnv -Pattern "^EMAIL_CODE_SIGNIN=" -Quiet)) { Add-Content -Encoding ascii $AuthEnv "EMAIL_CODE_SIGNIN=true" }
 $internal = (Get-Content $AuthEnv | Where-Object { $_ -like "AUTH_INTERNAL_SECRET=*" }) -replace "^AUTH_INTERNAL_SECRET=", ""
 
 # ---- Stop the old-mode servers
@@ -82,11 +80,9 @@ foreach ($port in 3000, 4000, 8000) {
 $env:MONGODB_URI = "mongodb://127.0.0.1:27017"
 $env:MONGODB_READONLY_URI = "mongodb://127.0.0.1:27017"
 $env:MONGODB_DB = $AppDb
-$env:AUTH_PROVIDER = "better_auth"
 $env:AUTH_SERVICE_URL = "http://127.0.0.1:4000"
 $env:AUTH_INTERNAL_SECRET = $internal
 $env:SEED_SAMPLE_PROJECTS = "false"
-$env:ALLOW_SIGNUP = "false"
 $env:FRONTEND_URL = "http://localhost:3000"
 $env:BACKEND_URL = "http://127.0.0.1:8000"
 $env:AUTH_URL = "http://127.0.0.1:4000"

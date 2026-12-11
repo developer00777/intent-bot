@@ -11,7 +11,8 @@ from dataclasses import replace
 import pytest
 
 from backend import admin, projects
-from backend.auth import create_user, sessions, users
+from backend.auth import users
+from tests.authkit import create_user, sessions
 from backend.db import client, db, invalidate_project_cache, project_scope
 from backend.schema_discovery import clear_schema_cache
 
@@ -42,9 +43,9 @@ def restricted_project(mongo):
 # --------------------------------------------------
 
 ANALYST_FORBIDDEN = [
-    ("post", "/api/admin/users", {"username": "newbie", "password": "long-enough-pass"}),
+    ("post", "/api/admin/invites", {"name": "Newbie", "role": "admin"}),
     ("patch", "/api/admin/users/tester", {"role": "admin"}),
-    ("post", "/api/admin/users/tester/password", {"new_password": "long-enough-pass"}),
+    ("put", "/api/admin/users/tester/permissions", {"grants": ["users:update"], "denies": []}),
     ("post", "/api/admin/users/tester/sessions/revoke", None),
 ]
 
@@ -58,7 +59,7 @@ def test_analyst_is_refused_account_management(logged_in, method, path, body):
 
 def test_analyst_cannot_make_themselves_admin(logged_in):
     logged_in.patch("/api/admin/users/tester", json={"role": "admin"})
-    assert users.find_one({"username": "tester"}).get("role", "analyst") == "analyst"
+    assert users.find_one({"username": "tester"}).get("role", "user") == "user"
 
 
 @pytest.mark.parametrize("path", ["/api/catalog", "/api/projects"])
@@ -67,10 +68,9 @@ def test_workspace_pages_are_open_to_members(logged_in, path):
 
 
 @pytest.mark.parametrize("path", ["/api/admin/agents", "/api/admin/integrations"])
-def test_agent_map_is_open_to_everyone_signed_in(logged_in, app_client, path):
-    # Open to every user; the map lists only datasets the caller may read
-    # (test_hardening checks that private uploads of others stay hidden).
-    assert logged_in.get(path).status_code == 200
+def test_agent_pages_are_for_administrators(logged_in, app_client, path):
+    # Standard users are refused (test_hardening checks managers and admins).
+    assert logged_in.get(path).status_code == 403
     logged_in.post("/api/auth/logout")
     assert app_client.get(path).status_code == 401
 
@@ -167,19 +167,6 @@ def test_too_many_joins_are_refused(restricted_project):
 # M-3, M-4, M-5, L-1, L-5: abuse limits and hardening
 # --------------------------------------------------
 
-def test_login_locks_account_across_ip_addresses(app_client, user, monkeypatch):
-    from backend import auth
-
-    auth._failures.clear()
-    monkeypatch.setattr(auth, "settings", replace(auth.settings, login_max_attempts=100,
-                                                  login_max_attempts_per_account=3))
-    for _ in range(3):
-        app_client.post("/api/auth/login", json={"username": user["username"], "password": "wrong-password"})
-    response = app_client.post("/api/auth/login", json=user)
-    assert response.status_code == 429
-    auth._failures.clear()
-
-
 def test_public_health_discloses_no_configuration(app_client):
     assert set(app_client.get("/api/health").json()) == {"status", "mongodb"}
     assert set(app_client.get("/api/readyz").json()) == {"status"}
@@ -189,7 +176,7 @@ def test_signup_and_self_service_plans_are_off_by_default():
     from pathlib import Path
 
     source = Path(__file__).resolve().parent.parent.joinpath("backend", "config.py").read_text(encoding="utf-8")
-    assert '_bool("ALLOW_SIGNUP", False)' in source
+    assert "ALLOW_SIGNUP" not in source  # the backend has no sign-up; the auth service decides (SELF_SIGNUP=false)
     assert '_bool("SELF_SERVICE_PLANS", False)' in source
 
 

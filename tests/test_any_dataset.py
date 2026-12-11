@@ -14,7 +14,7 @@ import json
 
 import pytest
 
-from backend import chat_service, data_catalog, langchain_agent, monitors, saved_questions, value_check
+from backend import chat_service, data_catalog, langchain_agent, monitors, suggestions, value_check
 from backend.db import db
 from backend.schema_discovery import get_schema
 from tests.conftest import sse_events
@@ -121,7 +121,7 @@ def test_routing_fallback_knows_the_new_datasets_words(crops, monkeypatch):
 
 
 def test_suggested_questions_come_from_the_uploaded_columns(crops):
-    groups = {g["dataset"]: g for g in crops.get("/api/saved-questions/suggestions").json()["groups"]}
+    groups = {g["dataset"]: g for g in crops.get("/api/suggestions").json()["groups"]}
     questions = groups["crop_yields"]["questions"]
     assert questions[0] == "How many records are in Crop Yields?"
     joined = " ".join(questions).lower()

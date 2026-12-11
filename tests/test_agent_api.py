@@ -84,7 +84,7 @@ def test_datasets_lists_fields(app_client, api_key):
 def test_agent_queries_show_only_your_own_calls(logged_in):
     from datetime import datetime, timezone
 
-    me = logged_in.get("/api/auth/me").json()["user"]["username"]
+    me = logged_in.get("/api/session").json()["user"]["username"]
     now = datetime.now(timezone.utc)
     agent_api.LOG.insert_many([
         {"ts": now, "user": me, "agent": "mine", "tool": "ask_data", "status": "answered", "latency_ms": 10},
@@ -188,7 +188,8 @@ def test_internal_logs_are_never_datasets(mongo):
 
 @pytest.fixture()
 def admin_client(app_client, mongo):
-    from backend.auth import create_user, users
+    from backend.auth import users
+    from tests.authkit import create_user
 
     users.delete_many({"username": "pgadmin"})
     create_user("pgadmin", "correct-horse-battery", "PG Admin", role="admin")
@@ -198,9 +199,14 @@ def admin_client(app_client, mongo):
     users.delete_many({"username": "pgadmin"})
 
 
-def test_playground_is_open_to_everyone(logged_in, app_client):
-    assert logged_in.get("/api/agent/playground/status").status_code == 200
-    logged_in.post("/api/auth/logout")
+def test_playground_refuses_standard_users(logged_in):
+    # Every playground route is for administrators (see test_playground_status_signals).
+    assert logged_in.get("/api/agent/playground/status").status_code == 403
+    assert logged_in.post("/api/agent/playground/mcp", json={"tool": "list_datasets"}).status_code == 403
+    assert logged_in.post("/api/agent/playground/personal", json={"persona_id": "people-lead"}).status_code == 403
+
+
+def test_playground_needs_a_session(app_client):
     assert app_client.get("/api/agent/playground/status").status_code == 401
 
 

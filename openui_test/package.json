@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "predev": "node scripts/ensure-services.mjs",
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
@@ -11,9 +12,9 @@
     "openui:assets": "node scripts/generate-openui-assets.mjs",
     "openui:validate": "node scripts/validate-openui.mjs",
     "test": "npm run typecheck && npm run lint",
-    "cf:build": "opennextjs-cloudflare build",
-    "cf:preview": "opennextjs-cloudflare build && opennextjs-cloudflare preview",
-    "cf:deploy": "opennextjs-cloudflare build && opennextjs-cloudflare deploy"
+    "cf:build": "opennextjs-cloudflare build && node scripts/copy-prebuilt-pages.mjs",
+    "cf:preview": "npm run cf:build && opennextjs-cloudflare preview",
+    "cf:deploy": "npm run cf:build && opennextjs-cloudflare deploy"
   },
   "dependencies": {
     "@openuidev/lang-core": "0.3.0",
@@ -31,7 +32,7 @@
     "lucide-react": "^0.575.0",
     "next": "^16.4.6",
     "openai": "^6.49.0",
-    "qrcode": "1.5.4",
+    "posthog-js": "^1.458.6",
     "react": "19.2.3",
     "react-dom": "19.2.3",
     "react-globe.gl": "^2.38.0",
@@ -53,7 +54,6 @@
     "@types/d3-shape": "^3.1.6",
     "@types/geojson": "^7946.0.16",
     "@types/node": "^20",
-    "@types/qrcode": "1.5.6",
     "@types/react": "^19",
     "@types/react-dom": "^19",
     "@types/three": "^0.180.0",

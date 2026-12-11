@@ -33,6 +33,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from backend import account, opportunities
+from backend import permissions
 from backend.auth import require_user
 from backend.db import business_collection_names, db, project_scope
 from backend.guardrails import GuardrailViolation, check_question
@@ -499,5 +500,5 @@ def query_summary(days=30, limit=100, username=None):
 def agent_queries(days: int = 30, limit: int = 100, user=Depends(require_user)):
     """Everyone sees their own agent calls; administrators see all of them."""
 
-    own = None if user.get("role") == "admin" else user["username"]
+    own = None if permissions.has(user, "integrations:read") else user["username"]
     return query_summary(max(1, min(days, 90)), max(1, min(limit, 500)), username=own)

@@ -5,6 +5,7 @@ import { CheckCircle2, FileSpreadsheet, FolderOpen, Globe2, Loader2, Lock, Uploa
 
 import { ACCEPT, isDatasetFile } from "@/components/dataset-upload";
 import { authFetch, errorMessage } from "@/lib/api";
+import { track } from "@/lib/analytics";
 import { notifyProjectsChanged } from "@/lib/project";
 
 /**
@@ -135,6 +136,8 @@ export function BatchUpload({
     const results: BatchResult[] = [];
     for (const item of chosen) {
       update(item.key, { status: "importing", message: undefined });
+      const format = (item.file.name.split(".").pop() ?? "").toLowerCase().slice(0, 8);
+      track("file_upload_started", { format, size_kb: Math.round(item.file.size / 1024), batch: true });
       try {
         const response = await authFetch("/api/catalog/upload", {
           method: "POST",
@@ -145,8 +148,12 @@ export function BatchUpload({
             description: `Imported from ${item.path}${item.sheet && item.sheetCount > 1 ? `, sheet "${item.sheet}"` : ""}`,
           }),
         });
-        if (!response.ok) throw new Error(await errorMessage(response, "The import failed."));
+        if (!response.ok) {
+          track("file_upload_failed", { format, status: response.status, batch: true });
+          throw new Error(await errorMessage(response, "The import failed."));
+        }
         const body = (await response.json()) as { name: string; label: string; rows_imported: number };
+        track("file_upload_success", { format, rows: body.rows_imported, batch: true });
         results.push({ name: body.name, label: body.label, rows: body.rows_imported });
         update(item.key, { status: "done", message: `${body.rows_imported.toLocaleString()} rows imported` });
       } catch (failure) {

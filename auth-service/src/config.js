@@ -46,6 +46,26 @@ function smtpConfig() {
   };
 }
 
+// Brevo (https://www.brevo.com): email sent over HTTPS, for hosts that block
+// SMTP (Render's free plan does). MAIL_FROM must be a sender verified in Brevo.
+function brevoConfig() {
+  const apiKey = process.env.BREVO_API_KEY?.trim();
+  if (!apiKey) return null;
+  const from = parseSender(process.env.MAIL_FROM);
+  if (!from) {
+    throw new Error("BREVO_API_KEY needs MAIL_FROM, a sender verified in Brevo, e.g. Intent Bot <you@gmail.com>");
+  }
+  return { apiKey, from };
+}
+
+/** "Name <a@b.c>" or "a@b.c" -> { name, email }, or null. */
+export function parseSender(value) {
+  const text = String(value ?? "").trim();
+  const match = text.match(/^(?:"?([^"<]*?)"?\s*)?<([^<>\s]+@[^<>\s]+)>$/) ?? text.match(/^()([^<>\s]+@[^<>\s]+)$/);
+  if (!match) return null;
+  return { name: match[1]?.trim() || "Intent Bot", email: match[2] };
+}
+
 export function loadConfig() {
   const secret = required("BETTER_AUTH_SECRET");
   if (secret.length < 32) {
@@ -69,6 +89,9 @@ export function loadConfig() {
     internalSecret,
     mongodbUri: required("MONGODB_URI"),
     authDb,
+    // The backend's database. When set, a password reset here also revokes
+    // the person's personal API keys there (app_api_keys).
+    appDb,
     // The browser reaches this service through the frontend's /api/auth/* proxy,
     // so the public base URL is the frontend's own origin.
     frontendUrl,
@@ -83,23 +106,56 @@ export function loadConfig() {
     social: socialConfig(),
     // PASSKEYS=true: "Sign in with a passkey" and Settings -> Passkeys. Off by default.
     passkeys: ["1", "true", "yes", "on"].includes(String(process.env.PASSKEYS ?? "").trim().toLowerCase()),
-    // EMAIL_CODE_SIGNIN=true: every email + password sign-in also needs a
-    // 6-digit code sent to that email address (needs SMTP_* in production).
-    emailCode: ["1", "true", "yes", "on"].includes(String(process.env.EMAIL_CODE_SIGNIN ?? "").trim().toLowerCase()),
-    emailCodeMinutes: 10,
     smtp: smtpConfig(),
+    // Preferred over SMTP when both are set.
+    brevo: brevoConfig(),
     // SELF_SIGNUP=true: anyone may create an account (email + password or
     // single sign-on) and starts as a standard user with an empty workspace.
     // false (default): accounts only come from admin invite links.
     selfSignup: ["1", "true", "yes", "on"].includes(String(process.env.SELF_SIGNUP ?? "").trim().toLowerCase()),
+    // Minutes an emailed verification or password-reset link stays valid.
+    verificationMinutes: int("VERIFICATION_LINK_MINUTES", 60),
+    passwordResetMinutes: int("PASSWORD_RESET_MINUTES", 30),
   };
-  if (config.emailCode && !config.smtp && process.env.NODE_ENV === "production") {
-    throw new Error("EMAIL_CODE_SIGNIN=true needs SMTP_HOST, SMTP_USER and SMTP_PASS to send the codes.");
+  // Emailed links (verify your address, forgot password, invitations) need a
+  // way to send mail. Outside production, without SMTP, they are printed in
+  // this service's console so the flows can be tried locally.
+  const canSend = Boolean(config.brevo || config.smtp);
+  config.emailLinks = canSend || process.env.NODE_ENV !== "production";
+  // EMAIL_VERIFICATION=true: a password sign-in is refused until the person has
+  // clicked a link sent to their address. Default: off, so signing in is just
+  // email + password. Accounts come from invite links an admin hands out, and
+  // email is used for "forgot password" (and invitations) only.
+  const verification = String(process.env.EMAIL_VERIFICATION ?? "").trim().toLowerCase();
+  config.emailVerification = ["1", "true", "yes", "on"].includes(verification);
+  // Set by the operator (true) or only implied by SMTP being configured (false).
+  config.emailVerificationExplicit = Boolean(verification);
+  if (config.emailVerification && !config.emailLinks) {
+    throw new Error("EMAIL_VERIFICATION=true needs BREVO_API_KEY + MAIL_FROM, or SMTP_HOST, SMTP_USER and SMTP_PASS, to send the links.");
   }
   return config;
 }
 
-export const ROLES = ["admin", "manager", "analyst"];
+// Lowest to highest. What a role may do in the application is decided by the
+// backend (backend/permissions.py); this service stores the role and enforces
+// who may assign it. Keep the names in step with ROLES there (a backend test checks).
+export const ROLES = ["user", "admin", "manager"];
+export const DEFAULT_ROLE = "user";
+// Roles of the earlier five-role model; stored values are migrated at start.
+export const LEGACY_ROLES = { viewer: "user", analyst: "user", data_manager: "admin", super_admin: "manager" };
+// May read the admin console (people, invites, sign-in activity).
+export const CONSOLE_ROLES = ["admin", "manager"];
+// May invite, change, suspend and reset accounts below admin.
+export const ADMIN_ROLES = ["admin", "manager"];
+// Admins and managers: only a manager may create, change, suspend or reset them.
+export const PRIVILEGED_ROLES = ["admin", "manager"];
+// Full control, including other admins and managers.
+export const TOP_ROLE = "manager";
+
+export function normalizeRole(role) {
+  const name = LEGACY_ROLES[role] ?? role;
+  return ROLES.includes(name) ? name : "user";
+}
 export const COOKIE_PREFIX = "intentbot";
 export const MIN_PASSWORD = 10;
 export const MAX_PASSWORD = 128;

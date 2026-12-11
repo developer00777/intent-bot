@@ -1,5 +1,6 @@
 // Invite links (account creation) and password links (resets), shared by an
-// administrator directly with the person; no email provider is required.
+// administrator directly with the person or, when the invite names an address
+// and mail can be sent, emailed to them. Also the sign-in event log.
 //
 // Tokens are 256-bit random values. Only their SHA-256 is stored, every link
 // is single use and expires. The token travels in the URL fragment (#...), so
@@ -9,7 +10,7 @@ import { createHash, randomBytes } from "node:crypto";
 
 import { ObjectId } from "mongodb";
 
-import { MAX_PASSWORD, MIN_PASSWORD, ROLES } from "./config.js";
+import { LEGACY_ROLES, MAX_PASSWORD, MIN_PASSWORD, ROLES } from "./config.js";
 
 const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
@@ -71,6 +72,98 @@ export class Onboarding {
     await this.failures.createIndex({ updated_at: 1 }, { expireAfterSeconds: 86400 });
     await this.events.createIndex({ at: 1 }, { expireAfterSeconds: 90 * 86400 });
     await this.events.createIndex({ email: 1, at: -1 });
+    await this.events.createIndex({ action: 1, at: -1 });
+  }
+
+  /** Rename roles from the three-role model on open invites. Safe on every start. */
+  async migrateRoles() {
+    for (const [from, to] of Object.entries(LEGACY_ROLES)) {
+      await this.invites.updateMany({ role: from }, { $set: { role: to } });
+    }
+  }
+
+  // ---------------- sign-in activity (admin console) ----------------
+
+  static dayStart(value, addDays = 0) {
+    if (!value) return null;
+    const match = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(value));
+    if (!match) throw new OnboardingError(400, "bad_request", "Dates must look like 2026-12-31.");
+    return new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]) + addDays));
+  }
+
+  /** One page of events, newest first. Filters: email, action ("login." = every login event), dates. */
+  async listEvents({ page = 1, pageSize = 50, email, action, dateFrom, dateTo } = {}) {
+    const size = Math.max(1, Math.min(200, Number.parseInt(pageSize, 10) || 50));
+    const current = Math.max(1, Number.parseInt(page, 10) || 1);
+    const query = {};
+    if (email) {
+      const value = String(email).trim().toLowerCase().slice(0, 254);
+      query.$or = [{ email: value }, { actor: value }];
+    }
+    if (action) {
+      const value = String(action).trim().slice(0, 60);
+      query.action = value.endsWith(".")
+        ? { $regex: "^" + value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") }
+        : value;
+    }
+    const from = Onboarding.dayStart(dateFrom);
+    const to = Onboarding.dayStart(dateTo, 1);
+    if (from || to) query.at = { ...(from ? { $gte: from } : {}), ...(to ? { $lt: to } : {}) };
+    const total = await this.events.countDocuments(query);
+    const docs = await this.events.find(query).sort({ at: -1 }).skip((current - 1) * size).limit(size).toArray();
+    return {
+      events: docs.map((doc) => ({
+        id: String(doc._id),
+        at: doc.at?.toISOString?.() ?? null,
+        action: doc.action,
+        email: doc.email ?? null,
+        actor: doc.actor ?? null,
+        ip: doc.ip ?? null,
+        details: doc.details ?? {},
+      })),
+      total,
+      page: current,
+      page_size: size,
+      pages: Math.max(1, Math.ceil(total / size)),
+      actions: (await this.events.distinct("action")).filter(Boolean).sort(),
+    };
+  }
+
+  /** Sign-ins, failures, lockouts and registrations per UTC day (aggregated in MongoDB). */
+  async summarizeEvents(days) {
+    const span = Math.max(1, Math.min(180, Number.parseInt(days, 10) || 30));
+    const today = new Date();
+    const start = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), today.getUTCDate() - (span - 1)));
+    const groups = {
+      success: ["login.success", "login.passkey", "login.sso"],
+      failed: ["login.failed"],
+      lockouts: ["login.lockout"],
+      signups: ["signup", "invite.accept"],
+      resets: ["password_link.use", "password.reset"],
+      verified: ["email.verified"],
+    };
+    const wanted = Object.values(groups).flat();
+    const rows = await this.events.aggregate([
+      { $match: { at: { $gte: start }, action: { $in: wanted } } },
+      { $group: { _id: { day: { $dateToString: { format: "%Y-%m-%d", date: "$at", timezone: "UTC" } }, action: "$action" }, n: { $sum: 1 } } },
+    ]).toArray();
+    const keyOf = (action) => Object.keys(groups).find((key) => groups[key].includes(action));
+    const byDay = new Map();
+    const totals = Object.fromEntries(Object.keys(groups).map((key) => [key, 0]));
+    for (const row of rows) {
+      const key = keyOf(row._id.action);
+      const day = byDay.get(row._id.day) ?? {};
+      day[key] = (day[key] ?? 0) + row.n;
+      byDay.set(row._id.day, day);
+      totals[key] += row.n;
+    }
+    const series = [];
+    for (let offset = 0; offset < span; offset += 1) {
+      const day = new Date(start.getTime() + offset * 86400000).toISOString().slice(0, 10);
+      series.push({ day, ...Object.fromEntries(Object.keys(groups).map((key) => [key, byDay.get(day)?.[key] ?? 0])) });
+    }
+    const distinct = await this.events.distinct("email", { at: { $gte: start }, action: { $in: groups.success }, email: { $ne: null } });
+    return { ...totals, distinct_sign_ins: distinct.length, series };
   }
 
   /** Security event log. Never stores passwords or tokens. */
@@ -84,16 +177,19 @@ export class Onboarding {
 
   // ---------------- invites ----------------
 
-  async createInvite({ name, role, createdBy }) {
+  /** `email` (optional) binds the invite to one address: only that address can accept it. */
+  async createInvite({ name, role, createdBy, email = null }) {
     const displayName = cleanName(name);
     if (!displayName) throw new OnboardingError(422, "invalid_name", "Enter the person's name.");
     if (!ROLES.includes(role)) throw new OnboardingError(422, "invalid_role", "Unknown role.");
+    const boundEmail = email ? validateEmail(email) : null;
     const token = newToken();
     const now = new Date();
     const doc = {
       token_hash: hashToken(token),
       name: displayName,
       role,
+      email: boundEmail,
       created_by: createdBy,
       created_at: now,
       expires_at: new Date(now.getTime() + this.config.inviteHours * 3600 * 1000),
@@ -102,11 +198,12 @@ export class Onboarding {
       revoked_at: null,
     };
     const { insertedId } = await this.invites.insertOne(doc);
-    await this.record("invite.create", { actor: createdBy, details: { role, name: displayName } });
+    await this.record("invite.create", { actor: createdBy, email: boundEmail, details: { role, name: displayName } });
     return {
       id: String(insertedId),
       name: displayName,
       role,
+      email: boundEmail,
       expires_at: doc.expires_at.toISOString(),
       url: `${this.config.frontendUrl}/invite#${token}`,
     };
@@ -120,6 +217,7 @@ export class Onboarding {
       id: String(doc._id),
       name: doc.name,
       role: doc.role,
+      email: doc.email ?? null,
       created_by: doc.created_by,
       created_at: doc.created_at?.toISOString?.() ?? null,
       expires_at: doc.expires_at?.toISOString?.() ?? null,
@@ -152,7 +250,7 @@ export class Onboarding {
       expires_at: { $gt: new Date() },
     });
     if (!doc) throw new OnboardingError(404, "invalid_invite", "This invite link is invalid, used or expired.");
-    return { name: doc.name, role: doc.role, expires_at: doc.expires_at.toISOString() };
+    return { name: doc.name, role: doc.role, email: doc.email ?? null, expires_at: doc.expires_at.toISOString() };
   }
 
   /** Atomically claim an invite so a link can never create two accounts. */
@@ -163,11 +261,23 @@ export class Onboarding {
         accepted_at: null,
         revoked_at: null,
         expires_at: { $gt: new Date() },
+        // An invite sent to one address can only be accepted with that address.
+        $or: [{ email: null }, { email: { $exists: false } }, { email }],
       },
       { $set: { accepted_at: new Date(), accepted_email: email } },
       { returnDocument: "after" },
     );
-    if (!doc) throw new OnboardingError(404, "invalid_invite", "This invite link is invalid, used or expired.");
+    if (!doc) {
+      // Whoever holds the link already sees the address it was sent to, so
+      // saying "wrong address" tells them nothing new and is far clearer.
+      const open = await this.invites.findOne({
+        token_hash: hashToken(String(token ?? "")), accepted_at: null, revoked_at: null, expires_at: { $gt: new Date() },
+      });
+      if (open?.email && open.email !== email) {
+        throw new OnboardingError(403, "invite_email_mismatch", "This invitation was sent to a different email address. Use that address.");
+      }
+      throw new OnboardingError(404, "invalid_invite", "This invite link is invalid, used or expired.");
+    }
     return doc;
   }
 

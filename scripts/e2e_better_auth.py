@@ -13,9 +13,6 @@ Needs: MongoDB on localhost:27017, `npm install` in auth-service/ and openui_tes
 """
 
 import argparse
-import base64
-import hashlib
-import hmac
 import io
 import json
 import os
@@ -40,17 +37,6 @@ TOM_EMAIL = "tom.e2e@example.test"  # reserved test domain, not a real mailbox
 NEW_EMAIL = "nia.e2e@example.test"
 PASSWORD_NEW = "e2e-" + secrets.token_urlsafe(12)
 
-
-def totp(uri):
-    """The 6-digit code an authenticator app shows for an otpauth:// URI (RFC 6238)."""
-
-    from urllib.parse import parse_qs
-
-    secret = parse_qs(urlparse(uri).query)["secret"][0]
-    key = base64.b32decode(secret + "=" * (-len(secret) % 8), casefold=True)
-    digest = hmac.new(key, int(time.time() // 30).to_bytes(8, "big"), hashlib.sha1).digest()
-    offset = digest[-1] & 0x0F
-    return f"{(int.from_bytes(digest[offset:offset + 4], 'big') & 0x7FFFFFFF) % 1_000_000:06d}"
 
 results = []
 
@@ -98,24 +84,25 @@ def token_of(url):
     return urlparse(url).fragment
 
 
-def emailed_code(email):
-    """The last sign-in code 'sent' to email. Without SMTP the auth service prints it."""
+def emailed_link(kind, email):
+    """The last link of this kind 'sent' to email. Without SMTP the auth service prints it."""
 
     import re
 
     log = (ROOT / "logs" / "e2e_auth.log").read_text(encoding="utf-8", errors="replace")
-    found = re.findall(rf"sign-in code for {re.escape(email)}: (\d{{6}})", log)
+    found = re.findall(rf"\[dev email\] {kind} link for {re.escape(email)}: (\S+)", log)
     return found[-1] if found else ""
 
 
-def finish_with_code(http, email):
-    """Second step after a password or invite: request the emailed code and enter it."""
+def open_link(http, url):
+    """Open an emailed link in this browser (same origin as the frontend)."""
 
-    sent = http.post("/api/auth/two-factor/send-otp", json={})
-    if sent.status_code != 200:
-        return sent
-    time.sleep(0.5)
-    return http.post("/api/auth/two-factor/verify-otp", json={"code": emailed_code(email)})
+    parsed = urlparse(url)
+    return http.get(parsed.path + (f"?{parsed.query}" if parsed.query else ""))
+
+
+def sign_in(http, email, password):
+    return http.post("/api/auth/sign-in/email", json={"email": email, "password": password})
 
 
 def run_flow(admin_email, with_llm):
@@ -129,41 +116,44 @@ def run_flow(admin_email, with_llm):
     config = browser.get("/api/session/config").json()
     check("backend reports Better Auth, no public sign-up", config == {"provider": "better_auth", "signup_enabled": False}, config)
     providers = browser.get("/api/auth/onboarding/providers")
-    check("sign-in page is told sign-up is open (SELF_SIGNUP)", providers.json().get("self_signup") is True, providers.text)
-    check("SSO providers endpoint answers", providers.status_code == 200, providers.text)
-    check("sign-in codes are emailed (EMAIL_CODE_SIGNIN)", providers.json().get("email_code") is True, providers.text)
-    check("no company login or passkeys unless configured",
-          providers.json().get("providers") == [] and providers.json().get("passkeys") is False, providers.text)
+    options = providers.json()
+    check("sign-in options endpoint answers", providers.status_code == 200, providers.text)
+    check("sign-up is open (SELF_SIGNUP)", options.get("self_signup") is True, options)
+    check("email verification and forgot password are on",
+          options.get("email_verification") is True and options.get("password_reset") is True, options)
+    check("no passkeys or company login unless configured, and no emailed-code step at all",
+          "email_code" not in options and options.get("providers") == [] and options.get("passkeys") is False, options)
 
-    print("\nFirst administrator (invite link from the server shell)")
+    print("\nFirst manager (one-time invite from the server shell, never 'first to register')")
     env = {**os.environ, **auth_env()}
-    out = subprocess.run(["node", "scripts/invite-admin.js", "--name", "E2E Admin"], cwd=ROOT / "auth-service",
-                         env=env, capture_output=True, text=True, timeout=60)
+    out = subprocess.run(["node", "scripts/invite-admin.js", "--name", "E2E Admin", "--email", admin_email],
+                         cwd=ROOT / "auth-service", env=env, capture_output=True, text=True, timeout=60)
     link = out.stdout.strip().splitlines()[-1] if out.returncode == 0 else ""
     check("invite-admin script prints a one-time link", link.startswith(f"{FRONTEND}/invite#"), out.stderr[-300:])
     inspect = browser.post("/api/auth/onboarding/invite", json={"token": token_of(link)})
-    check("invite link is valid and carries the admin role", inspect.status_code == 200 and inspect.json().get("role") == "admin", inspect.text)
+    check("invite link is valid and carries the manager role",
+          inspect.status_code == 200 and inspect.json().get("role") == "manager", inspect.text)
+    other = client().post("/api/auth/onboarding/accept",
+                          json={"token": token_of(link), "email": "someone.else@example.test", "password": PASSWORD_ADMIN})
+    check("the invite cannot be used with a different email", other.status_code == 403, other.text[:200])
     accept = browser.post("/api/auth/onboarding/accept",
                           json={"token": token_of(link), "email": admin_email, "password": PASSWORD_ADMIN})
-    check("person sets their own email and password", accept.status_code == 200 and accept.json().get("twoFactorRedirect") is True,
+    check("person sets their own password and is signed in", accept.status_code == 200 and browser.get("/api/session").status_code == 200,
           accept.text[:300])
-    check("no session until the emailed code is entered", browser.get("/api/session").status_code == 401)
-    verified = finish_with_code(browser, admin_email)
-    check("the emailed code signs them in", verified.status_code == 200, verified.text[:200])
-    check("session cookie is httpOnly", any("httponly" in c.lower() for c in verified.headers.get_list("set-cookie")))
-    reuse = browser.post("/api/auth/onboarding/accept",
-                         json={"token": token_of(link), "email": "other@example.test", "password": PASSWORD_ADMIN})
-    check("the same invite link cannot be used twice", reuse.status_code == 404)
+    check("session cookie is httpOnly", any("httponly" in c.lower() for c in accept.headers.get_list("set-cookie")))
+    reuse = client().post("/api/auth/onboarding/accept",
+                          json={"token": token_of(link), "email": admin_email, "password": PASSWORD_ADMIN})
+    check("the same invite link cannot be used twice", reuse.status_code in (404, 409), reuse.status_code)
 
     me = browser.get("/api/session").json().get("user", {})
-    check("backend sees the admin by email", me.get("username") == admin_email.lower() and me.get("role") == "admin", me)
+    check("backend sees the manager by email", me.get("username") == admin_email.lower() and me.get("role") == "manager", me)
     check("app home opens when signed in", browser.get("/").status_code == 200)
 
     print("\nEmpty workspace (no old data)")
     check("no datasets", browser.get("/api/explorer/datasets").json().get("datasets") == [])
     check("no conversations", browser.get("/api/threads/get").json().get("threads") == [])
     check("no artifacts", browser.get("/api/artifacts").json().get("artifacts", []) == [])
-    groups = browser.get("/api/saved-questions/suggestions").json()
+    groups = browser.get("/api/suggestions").json()
     check("no starter questions built from old data", not groups.get("groups"), groups)
     check("no sample projects", browser.get("/api/projects").json().get("projects", []) == [])
     check("no built-in datasets (their endpoint is gone)", browser.get("/api/datasets").status_code == 404)
@@ -193,28 +183,40 @@ def run_flow(admin_email, with_llm):
               str(excel_rows)[:300])
     bad = browser.post("/api/catalog/upload", files={"file": ("evil.exe", io.BytesIO(b"MZ"), "application/octet-stream")})
     check("disallowed file type is refused", bad.status_code in (400, 415, 422), bad.status_code)
+    if name:
+        original = browser.get(f"/api/catalog/{name}/original")
+        check("the original file is kept unchanged and downloadable", original.status_code == 200 and original.content == csv,
+              original.status_code)
+        compare = browser.get(f"/api/catalog/{name}/compare?rows=2").json()
+        check("original vs standardized view answers",
+              (compare.get("original") or {}).get("columns") == ["region", "product", "revenue", "units"], str(compare)[:200])
+    scan = browser.post("/api/catalog/upload", files={"file": ("scan.csv", io.BytesIO(b"%PDF-1.7 scan"), "text/csv")})
+    check("a PDF named .csv is refused honestly (no OCR claimed)", scan.status_code == 400 and "OCR" in scan.text, scan.text[:200])
+    jobs = browser.get("/api/catalog/jobs").json().get("jobs", [])
+    check("import history lists completed and failed jobs with their stage",
+          {"completed", "failed"} <= {j["status"] for j in jobs}
+          and any(j["status"] == "failed" and (j.get("error") or {}).get("stage") == "validating" for j in jobs), str(jobs)[:300])
 
-    print("\nSecond person (analyst) and data isolation")
-    invite = browser.post("/api/admin/invites", json={"name": "Tom", "role": "analyst"})
-    check("admin creates an invite link in the app", invite.status_code == 201, invite.text[:200])
+    print("\nSecond person (user) and data isolation")
+    invite = browser.post("/api/admin/invites", json={"name": "Tom", "role": "user", "email": TOM_EMAIL})
+    check("admin creates an invite for Tom's address", invite.status_code == 201, invite.text[:200])
+    check("the invite is emailed to Tom", emailed_link("invite", TOM_EMAIL) == invite.json().get("url"))
     tom = client()
     accepted = tom.post("/api/auth/onboarding/accept",
                         json={"token": token_of(invite.json()["url"]), "email": TOM_EMAIL, "password": PASSWORD_TOM})
-    tom_code = finish_with_code(tom, TOM_EMAIL) if accepted.status_code == 200 else accepted
-    check("Tom accepts and is signed in with the emailed code", tom_code.status_code == 200, tom_code.text[:200])
-    check("Tom is an analyst", tom.get("/api/session").json()["user"]["role"] == "analyst")
+    check("Tom accepts and is signed in", accepted.status_code == 200 and tom.get("/api/session").status_code == 200,
+          accepted.text[:200])
+    check("Tom is a user", tom.get("/api/session").json()["user"]["role"] == "user")
     tom_sets = [d.get("name") for d in tom.get("/api/explorer/datasets").json().get("datasets", [])]
     check("Tom cannot see the admin's private upload", name not in tom_sets, tom_sets)
     check("Tom cannot read its rows by name", tom.get(f"/api/explorer/{name}/rows").status_code in (403, 404))
-    tom_suggestions = tom.get("/api/saved-questions/suggestions").json().get("groups", [])
+    tom_suggestions = tom.get("/api/suggestions").json().get("groups", [])
     check("Tom's start screen is empty: no suggestions from the admin's datacards", tom_suggestions == [], tom_suggestions)
-    own_suggestions = browser.get("/api/saved-questions/suggestions").json().get("groups", [])
+    own_suggestions = browser.get("/api/suggestions").json().get("groups", [])
     check("the uploader's start screen fills in from their own datacards", {g["dataset"] for g in own_suggestions} >= {name}, own_suggestions)
     check("Tom cannot open the admin console", tom.get("/api/admin/overview").status_code == 403)
     check("Tom cannot create invites", tom.post("/api/admin/invites", json={"name": "X", "role": "admin"}).status_code == 403)
-    tom_map = tom.get("/api/admin/agents")
-    check("Tom can use the agent map too (every feature is open)", tom_map.status_code == 200, tom_map.text[:200])
-    check("...but it never lists the admin's datacards", name not in {d["name"] for d in tom_map.json().get("data", [])})
+    check("a user cannot open the agent map (agents:read)", tom.get("/api/admin/agents").status_code == 403)
     check("Tom can open the data catalog, scoped to his own data",
           name not in {d["name"] for d in tom.get("/api/projects").json().get("unassigned", [])})
     tom_up = tom.post("/api/catalog/upload", files={"file": ("tom_pipeline.csv", io.BytesIO(b"deal,amount\nA,10\nB,20\n"), "text/csv")})
@@ -223,17 +225,17 @@ def run_flow(admin_email, with_llm):
     admin_sees = {d.get("name") for d in browser.get("/api/explorer/datasets").json().get("datasets", [])}
     check("the admin (boss) does not see Tom's private datacard either", tom_name and tom_name not in admin_sees)
     check("nor in the admin's start-screen suggestions",
-          tom_name not in {g["dataset"] for g in browser.get("/api/saved-questions/suggestions").json().get("groups", [])})
+          tom_name not in {g["dataset"] for g in browser.get("/api/suggestions").json().get("groups", [])})
     thread = browser.post("/api/threads/create", json={"messages": []}).json()["id"]
     check("Tom cannot open the admin's conversation", tom.get(f"/api/threads/get/{thread}").status_code == 404)
 
     print("\nRoles, password links, sign-out")
-    promote = browser.patch(f"/api/admin/users/{TOM_EMAIL}", json={"role": "manager"})
-    check("admin makes Tom a manager", promote.status_code == 200, promote.text[:200])
+    promote = browser.patch(f"/api/admin/users/{TOM_EMAIL}", json={"role": "admin"})
+    check("the manager makes Tom an admin", promote.status_code == 200, promote.text[:200])
     time.sleep(11)  # backend trusts a verified session for 10 s
-    check("manager can read the admin console", tom.get("/api/admin/overview").status_code == 200)
-    check("manager still cannot change users",
-          tom.patch(f"/api/admin/users/{admin_email}", json={"role": "analyst"}).status_code == 403)
+    check("an admin can read the admin console", tom.get("/api/admin/overview").status_code == 200)
+    check("an admin cannot change the manager",
+          tom.patch(f"/api/admin/users/{admin_email}", json={"role": "user"}).status_code == 403)
     reset = browser.post(f"/api/admin/users/{TOM_EMAIL}/reset-link")
     check("admin creates a password link", reset.status_code == 201, reset.text[:200])
     done = client().post("/api/auth/onboarding/reset", json={"token": token_of(reset.json()["url"]), "password": PASSWORD_TOM + "-new"})
@@ -241,9 +243,8 @@ def run_flow(admin_email, with_llm):
     time.sleep(11)
     check("Tom's old session no longer works", tom.get("/api/session").status_code == 401)
     fresh = client()
-    login = fresh.post("/api/auth/sign-in/email", json={"email": TOM_EMAIL, "password": PASSWORD_TOM + "-new"})
-    login_done = finish_with_code(fresh, TOM_EMAIL) if login.status_code == 200 else login
-    check("Tom signs in with the new password + emailed code", login_done.status_code == 200, login_done.text[:200])
+    login = sign_in(fresh, TOM_EMAIL, PASSWORD_TOM + "-new")
+    check("Tom signs in with the new password", login.status_code == 200, login.text[:200])
     wrong = client().post("/api/auth/sign-in/email", json={"email": TOM_EMAIL, "password": "wrong-password-1"})
     check("wrong password is refused", wrong.status_code == 401, wrong.status_code)
     out_resp = fresh.post("/api/auth/sign-out", json={})
@@ -251,65 +252,55 @@ def run_flow(admin_email, with_llm):
     time.sleep(11)
     check("signed-out session is rejected by the backend", fresh.get("/api/session").status_code == 401)
 
-    print("\nPasswordless: email -> code -> in (like other AI assistants)")
-    quick = client()
-    asked = quick.post("/api/auth/email-otp/send-verification-otp", json={"email": admin_email, "type": "sign-in"})
-    check("asking for a sign-in code works", asked.status_code == 200, asked.text[:200])
+    print("\nForgot password (emailed link, Better Auth requestPasswordReset / resetPassword)")
+    forgot = client()
+    asked = forgot.post("/api/auth/request-password-reset", json={"email": TOM_EMAIL, "redirectTo": "/reset-password"})
+    unknown = client().post("/api/auth/request-password-reset", json={"email": "nobody.e2e@example.test", "redirectTo": "/reset-password"})
+    check("asking for a reset link answers the same for known and unknown emails",
+          asked.status_code == unknown.status_code == 200 and asked.json() == unknown.json(), (asked.text, unknown.text))
     time.sleep(0.5)
-    wrong_code = quick.post("/api/auth/sign-in/email-otp", json={"email": admin_email, "otp": "000000"})
-    check("a wrong code is refused", wrong_code.status_code != 200)
-    entered = quick.post("/api/auth/sign-in/email-otp", json={"email": admin_email, "otp": emailed_code(admin_email)})
-    check("the right code signs in, no password", entered.status_code == 200 and quick.get("/api/session").status_code == 200,
-          entered.text[:200])
-    check("other code types are refused",
-          client().post("/api/auth/email-otp/send-verification-otp", json={"email": admin_email, "type": "forget-password"}).status_code == 400)
+    landing = open_link(forgot, emailed_link("reset", TOM_EMAIL))
+    location = landing.headers.get("location", "")
+    check("the emailed link lands on the reset page with a token", landing.status_code in (302, 307) and "/reset-password?token=" in location,
+          location)
+    token = location.split("token=", 1)[-1].split("&", 1)[0]
+    done = forgot.post("/api/auth/reset-password", json={"token": token, "newPassword": PASSWORD_TOM + "-2"})
+    check("a new password is set with it", done.status_code == 200, done.text[:200])
+    again = client().post("/api/auth/reset-password", json={"token": token, "newPassword": PASSWORD_TOM + "-3"})
+    check("the reset link works only once", again.status_code != 200, again.status_code)
+    check("the old password no longer works", sign_in(client(), TOM_EMAIL, PASSWORD_TOM + "-new").status_code == 401)
+    check("the new password works", sign_in(client(), TOM_EMAIL, PASSWORD_TOM + "-2").status_code == 200)
 
-    print("\nAnyone signs up and gets a fresh, private workspace")
+    print("\nAnyone signs up, confirms their email, and gets a fresh private workspace")
     newbie = client()
-    signup = newbie.post("/api/auth/sign-up/email", json={"name": "Nia", "email": NEW_EMAIL, "password": PASSWORD_NEW})
+    signup = newbie.post("/api/auth/sign-up/email", json={"name": "Nia", "email": NEW_EMAIL, "password": PASSWORD_NEW,
+                                                           "callbackURL": "/verify-email"})
     check("a new person creates an account with their email", signup.status_code == 200, signup.text[:200])
-    check("sign-up alone gives no session (email not proven yet)", newbie.get("/api/session").status_code == 401)
-    first_in = newbie.post("/api/auth/sign-in/email", json={"email": NEW_EMAIL, "password": PASSWORD_NEW})
-    joined = finish_with_code(newbie, NEW_EMAIL) if first_in.status_code == 200 else first_in
-    check("they sign in with the code sent to their email", joined.status_code == 200, joined.text[:200])
+    check("sign-up alone gives no session (email not confirmed yet)", newbie.get("/api/session").status_code == 401)
+    early = sign_in(client(), NEW_EMAIL, PASSWORD_NEW)
+    check("signing in before confirming is refused with EMAIL_NOT_VERIFIED",
+          early.status_code == 403 and early.json().get("code") == "EMAIL_NOT_VERIFIED", early.text[:200])
+    time.sleep(0.5)
+    verified = open_link(newbie, emailed_link("verify", NEW_EMAIL))
+    check("the emailed link confirms the address and signs them in",
+          verified.status_code in (302, 307) and newbie.get("/api/session").status_code == 200, verified.text[:200])
     me_new = newbie.get("/api/session").json().get("user", {})
-    check("new accounts are standard users", me_new.get("role") == "analyst", me_new)
+    check("new accounts are users, never admins", me_new.get("role") == "user", me_new)
     check("their workspace starts empty (no one else's data)",
           newbie.get("/api/explorer/datasets").json().get("datasets") == [], newbie.get("/api/explorer/datasets").text[:200])
     check("no one else's conversations", newbie.get("/api/threads/get").json().get("threads") == [])
     check("they cannot open the admin console", newbie.get("/api/admin/overview").status_code == 403)
-    check("sign-up cannot choose its own role",
-          client().post("/api/auth/sign-up/email", json={"name": "E", "email": "eve.e2e@example.test", "password": PASSWORD_NEW,
-                                                          "role": "admin"}).status_code in (200, 400)
-          and newbie.get("/api/session").json()["user"]["role"] == "analyst")
+    eve = client().post("/api/auth/sign-up/email", json={"name": "E", "email": "eve.e2e@example.test", "password": PASSWORD_NEW,
+                                                          "role": "admin"})
+    eve_doc = MongoClient("mongodb://127.0.0.1:27017")[AUTH_DB]["user"].find_one({"email": "eve.e2e@example.test"}) or {}
+    check("sign-up cannot choose its own role", eve.status_code == 400 or eve_doc.get("role") in (None, "user"),
+          (eve.status_code, eve_doc.get("role")))
 
-    print("\nAuthenticator app as an alternative to emailed codes")
-    enable = newbie.post("/api/auth/two-factor/enable", json={"password": PASSWORD_NEW})
-    check("turning on MFA returns a QR link and 10 backup codes",
-          enable.status_code == 200 and enable.json().get("totpURI", "").startswith("otpauth://") and len(enable.json().get("backupCodes", [])) == 10,
-          enable.text[:200])
-    uri = enable.json().get("totpURI", "") if enable.status_code == 200 else ""
-    confirm = newbie.post("/api/auth/two-factor/verify-totp", json={"code": totp(uri)}) if uri else None
-    check("first code from the app confirms it", confirm is not None and confirm.status_code == 200)
-    step1 = client()
-    first = step1.post("/api/auth/sign-in/email", json={"email": NEW_EMAIL, "password": PASSWORD_NEW})
-    check("password alone asks for the second step, offering email or app",
-          first.status_code == 200 and first.json().get("twoFactorRedirect") is True
-          and {"otp", "totp"} <= set(first.json().get("twoFactorMethods", [])), first.text[:200])
-    check("no session before the code", step1.get("/api/session").status_code == 401)
-    check("a wrong code is refused", step1.post("/api/auth/two-factor/verify-totp", json={"code": "000000" if totp(uri) != "000000" else "111111"}).status_code == 401)
-    second = step1.post("/api/auth/two-factor/verify-totp", json={"code": totp(uri)})
-    check("the right code signs in", second.status_code == 200 and step1.get("/api/session").status_code == 200)
-    users_list = browser.get("/api/admin/users").json().get("users", [])
-    nia = next((u for u in users_list if u["username"] == NEW_EMAIL), {})
-    check("admin sees MFA is on for that person", nia.get("two_factor") is True, nia)
-    reset = browser.post(f"/api/admin/users/{NEW_EMAIL}/reset-mfa")
-    check("admin can reset MFA (lost phone)", reset.status_code == 200, reset.text[:200])
-    plain = client().post("/api/auth/sign-in/email", json={"email": NEW_EMAIL, "password": PASSWORD_NEW})
-    check("after the reset only the emailed code remains",
-          plain.status_code == 200 and plain.json().get("twoFactorMethods") == ["otp"], plain.text[:200])
-    check("people cannot switch the emailed code off",
-          newbie.post("/api/auth/two-factor/disable", json={"password": PASSWORD_NEW}).status_code == 404)
+    print("\nNo second step: the standard Better Auth email + password flow")
+    check("two-factor endpoints do not exist", newbie.post("/api/auth/two-factor/enable", json={"password": PASSWORD_NEW}).status_code == 404)
+    check("emailed sign-in codes do not exist",
+          client().post("/api/auth/email-otp/send-verification-otp", json={"email": NEW_EMAIL, "type": "sign-in"}).status_code == 404)
+    check("there is no MFA reset in the admin console", browser.post(f"/api/admin/users/{NEW_EMAIL}/reset-mfa").status_code in (404, 405))
     check("passkeys are off unless PASSKEYS=true", client().get("/api/auth/passkey/generate-authenticate-options").status_code == 404)
 
     if with_llm:
@@ -353,7 +344,10 @@ def auth_env():
         "AUTH_INTERNAL_SECRET": INTERNAL,
         "COOKIE_SECURE": "false",
         "SELF_SIGNUP": "true",
-        "EMAIL_CODE_SIGNIN": "true",
+        # The standard flow. No SMTP here: emailed links are printed in logs/e2e_auth.log.
+        "EMAIL_VERIFICATION": "true",
+        "NODE_ENV": "development",
+        "SMTP_HOST": "", "SMTP_USER": "", "SMTP_PASS": "",
     }
 
 
@@ -382,9 +376,9 @@ def main():
                                    # Explicit, so a cloud MONGODB_URI in .env is never touched.
                                    "MONGODB_URI": "mongodb://127.0.0.1:27017",
                                    "MONGODB_READONLY_URI": "mongodb://127.0.0.1:27017",
-                                   "MONGODB_DB": APP_DB, "AUTH_PROVIDER": "better_auth",
+                                   "MONGODB_DB": APP_DB,
                                    "AUTH_SERVICE_URL": f"http://127.0.0.1:{PORTS['auth']}",
-                                   "AUTH_INTERNAL_SECRET": INTERNAL, "FRONTEND_URL": FRONTEND, "COOKIE_SECURE": "false",
+                                   "AUTH_INTERNAL_SECRET": INTERNAL, "FRONTEND_URL": FRONTEND,
                                    "APP_ENV": "production", "QUERYABLE_LOG_DIR": str(ROOT / "logs" / "e2e"),
                                }))
         # A production build (rewrites are fixed at build time), served with

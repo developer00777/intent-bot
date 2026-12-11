@@ -1,5 +1,9 @@
 # Security Audit — Queryable Chatbot
 
+> **Historical record.** This audit describes the application before the Better Auth and role-based
+> access upgrade. The built-in login, `ALLOW_SIGNUP` and `COOKIE_SECURE` it mentions no longer exist;
+> see `docs/BETTER_AUTH_DESIGN.md` and `docs/USER_ROLES_AND_PERMISSIONS.md` for the current design.
+
 | | |
 |---|---|
 | **Audit date** | 13 November 2026 |

@@ -7,7 +7,8 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from backend import admin, chat_service, data_catalog, projects
-from backend.auth import create_user, sessions, users
+from backend.auth import users
+from tests.authkit import create_user, sessions
 from backend.db import db, invalidate_project_cache, project_scope
 from backend.schema_discovery import clear_schema_cache
 from backend.validator import validate_query
@@ -73,7 +74,7 @@ def test_use_without_saving_expires_and_keep_saves(admin_client):
     meta = {c["name"]: c for c in admin_client.get("/api/catalog").json()["collections"]}["t_temp"]["dataset"]
     assert meta["temporary"] is True and meta["expires_at"]
     # Queryable straight away (shared explicitly: uploads are private by default).
-    assert "t_temp" in projects.allowed_collections({"username": "x", "role": "analyst"})
+    assert "t_temp" in projects.allowed_collections({"username": "x", "role": "user"})
 
     # Keep makes it permanent.
     assert admin_client.post("/api/catalog/t_temp/keep").json()["dataset"]["temporary"] is False

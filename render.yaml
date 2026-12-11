@@ -1,4 +1,6 @@
 # Render Blueprint: FastAPI backend + Better Auth service (Dashboard -> New -> Blueprint).
+# Render is still required: it runs both server processes (Python and Node.js),
+# which cannot run on Cloudflare Workers. MongoDB Atlas holds the data.
 # The Next.js frontend is deployed separately (Cloudflare Workers, see
 # openui_test/wrangler.jsonc) and proxies /api/auth/* to the auth service and
 # every other /api/* to the backend.
@@ -7,7 +9,7 @@
 
 services:
   - type: web
-    name: queryable-chatbot-api
+    name: intentbot-api
     runtime: docker
     plan: free
     region: singapore
@@ -29,18 +31,12 @@ services:
       # The public URL of the frontend, e.g. https://intentbot.example.com
       - key: FRONTEND_URL
         sync: false
-      - key: COOKIE_SECURE
-        value: "true"
-      # Accounts come from invite links issued by an administrator.
-      - key: AUTH_PROVIDER
-        value: better_auth
+      # Sign-in is handled by the intentbot-auth service below (Better Auth).
       - key: AUTH_SERVICE_URL
         sync: false
       # Same value as AUTH_INTERNAL_SECRET on the auth service (32+ characters).
       - key: AUTH_INTERNAL_SECRET
         sync: false
-      - key: ALLOW_SIGNUP
-        value: "false"
       - key: SEED_SAMPLE_PROJECTS
         value: "false"
       - key: SELF_SERVICE_PLANS
@@ -78,9 +74,14 @@ services:
       # true: anyone may create an account (own empty workspace); false: invite links only
       - key: SELF_SIGNUP
         value: "false"
-      # Email -> 6-digit code sign-in; the codes are sent through this SMTP account
-      - key: EMAIL_CODE_SIGNIN
-        value: "true"
+      # Off: signing in is just email + password, no emailed link. Email is used
+      # for "Forgot password?" and invitations. If set to true, BREVO_API_KEY and
+      # MAIL_FROM must work (Render's free plan blocks SMTP).
+      - key: EMAIL_VERIFICATION
+        value: "false"
+      # Email over HTTPS (works on the free plan). See docs/SIGN_IN_SETUP_AND_USAGE.md.
+      - key: BREVO_API_KEY
+        sync: false
       - key: SMTP_HOST
         sync: false
       - key: SMTP_PORT

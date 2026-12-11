@@ -16,10 +16,11 @@ sys.path.insert(0, str(ROOT))
 # Must be set before any backend module is imported.
 os.environ["MONGODB_DB"] = "queryable_chatbot_test"
 os.environ["QUERYABLE_LOG_DIR"] = str(ROOT / "logs" / "test")
-os.environ.setdefault("LOGIN_MAX_ATTEMPTS", "3")
-os.environ.setdefault("LOGIN_LOCKOUT_SECONDS", "60")
-# Sign-up is off by default; the sign-up tests exercise it switched on.
-os.environ.setdefault("ALLOW_SIGNUP", "true")
+# The auth service is replaced by tests/authkit.py; never cache its answers,
+# so a role change or sign-out in a test applies on the very next request.
+os.environ["AUTH_SESSION_CACHE_SECONDS"] = "0"
+os.environ["AUTH_INTERNAL_SECRET"] = "test-internal-secret-" + "x" * 24
+os.environ["APP_ENV"] = "development"
 # Tests make many requests in a few seconds.
 os.environ.setdefault("CHAT_REQUESTS_PER_MINUTE", "0")
 
@@ -60,14 +61,32 @@ def mongo():
         db.drop_collection(name)
     db["span_companies"].insert_many([dict(row) for row in SPAN_ROWS])
 
-    from backend import auth, threads
+    from backend import audit, auth, threads
     from backend.schema_discovery import clear_schema_cache
 
     auth.ensure_indexes()
+    audit.ensure_indexes()
     threads.ensure_indexes()
     clear_schema_cache()
     yield db
     client.drop_database(TEST_DB)
+
+
+@pytest.fixture(autouse=True)
+def auth_service(monkeypatch):
+    """Every test talks to the in-process stand-in for the Better Auth service."""
+
+    import backend.main as main
+    from backend import better_auth
+    from tests import authkit
+
+    authkit.install(main.app)
+    service = authkit.FakeAuthService()
+    monkeypatch.setattr(better_auth, "call", service.call)
+    monkeypatch.setattr(better_auth, "forward_auth_api", service.forward)
+    authkit.reset()
+    yield service
+    authkit.reset()
 
 
 @pytest.fixture()
@@ -82,7 +101,8 @@ def app_client(mongo):
 
 @pytest.fixture()
 def user(mongo):
-    from backend.auth import create_user, users
+    from backend.auth import users
+    from tests.authkit import create_user
 
     users.delete_many({"username": "tester"})
     create_user("tester", "correct-horse-battery", "Tester")

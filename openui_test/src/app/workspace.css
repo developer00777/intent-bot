@@ -258,3 +258,8 @@
 .qc-integration__facts dt { color: var(--qc-ink-3); }
 .qc-integration__facts dd { margin: 0; color: var(--qc-ink); font-weight: 650; }
 .qc-integration__code { margin: 0; overflow-x: auto; white-space: pre; }
+.qc-drop-refused {
+  position: fixed; left: 50%; bottom: 24px; z-index: 96; transform: translateX(-50%); max-width: min(560px, calc(100vw - 32px));
+  padding: 12px 16px; border: 1px solid var(--qc-line-strong); border-radius: 12px; background: var(--qc-panel-solid);
+  color: var(--qc-ink); font-size: 13px; box-shadow: var(--qc-shadow);
+}

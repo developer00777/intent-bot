@@ -13,7 +13,7 @@
   "compatibility_date": "2026-10-01",
   "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
   "build": {
-    "command": "cd openui_test && rm -rf .next .open-next && npm ci --no-audit --no-fund && node scripts/patch-opennext-emfile.mjs && NODE_OPTIONS=--require=$PWD/scripts/emfile-guard.cjs BACKEND_URL=${BACKEND_URL:-https://queryable-chatbot-api.onrender.com} AUTH_URL=${AUTH_URL:-} npx opennextjs-cloudflare build 2>&1"
+    "command": "cd openui_test && rm -rf .next .open-next && npm ci --no-audit --no-fund && node scripts/patch-opennext-emfile.mjs && NODE_OPTIONS=--require=$PWD/scripts/emfile-guard.cjs BACKEND_URL=${BACKEND_URL:-https://intentbot-api.onrender.com} AUTH_URL=${AUTH_URL:-https://intentbot-auth.onrender.com} npx opennextjs-cloudflare build 2>&1 && node scripts/copy-prebuilt-pages.mjs"
   },
   "assets": {
     "directory": "openui_test/.open-next/assets",
@@ -31,9 +31,9 @@
     "crons": ["*/10 * * * *"]
   },
   "vars": {
-    "SESSION_COOKIE_NAME": "qc_session",
     // Backend pinged by the keep-warm cron (not a secret).
-    "BACKEND_URL": "https://queryable-chatbot-api.onrender.com"
+    "BACKEND_URL": "https://intentbot-api.onrender.com",
+    "AUTH_URL": "https://intentbot-auth.onrender.com"
   },
   "observability": {
     "enabled": true

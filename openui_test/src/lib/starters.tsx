@@ -9,7 +9,7 @@ export const BRAND_LOGOS = {
 /*
  * A fresh workspace shows nothing under the chat box. Suggestions appear only
  * once the user has data: they are built from the columns of their own
- * datasets (GET /api/saved-questions/suggestions) in cloud-chat.tsx.
+ * datasets (GET /api/suggestions) in cloud-chat.tsx.
  */
 export const PROMPT_TEMPLATES: PromptTemplate[] = [];
 

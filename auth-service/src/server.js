@@ -1,6 +1,7 @@
 // HTTP entry point of the auth service.
 //
-//   /api/auth/*                    Better Auth (sign-in, sign-out, session, password change)
+//   /api/auth/*                    Better Auth (sign-in, sign-out, session, password change,
+//                                  email verification, forgot / reset password, Google sign-in)
 //   /api/auth/onboarding/*         invite and password links (public, single use)
 //   /internal/*                    called only by the FastAPI backend, with AUTH_INTERNAL_SECRET
 //   /healthz                       liveness + MongoDB ping
@@ -9,13 +10,14 @@
 // /internal/* is not proxied by the frontend and also requires the shared secret.
 
 import { createServer } from "node:http";
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { pathToFileURL } from "node:url";
 
 import { MongoClient } from "mongodb";
 
 import { createAuth, enabledProviders } from "./auth.js";
-import { loadConfig, ROLES } from "./config.js";
+import { ADMIN_ROLES, CONSOLE_ROLES, DEFAULT_ROLE, LEGACY_ROLES, loadConfig, normalizeRole, PRIVILEGED_ROLES, ROLES, TOP_ROLE } from "./config.js";
+import { checkBrevo, checkSmtp, createMailer } from "./mailer.js";
 import { cleanName, Onboarding, OnboardingError, validateEmail, validatePassword } from "./onboarding.js";
 
 const MAX_BODY = 64 * 1024;
@@ -91,22 +93,52 @@ function safeEqual(a, b) {
   return left.length === right.length && timingSafeEqual(left, right);
 }
 
-export async function createApp(config = loadConfig()) {
+export async function createApp(baseConfig = loadConfig()) {
+  const config = { ...baseConfig };
   const client = new MongoClient(config.mongodbUri, { serverSelectionTimeoutMS: 5000 });
   await client.connect();
   const db = client.db(config.authDb);
+  const onboarding = new Onboarding(db, config);
+  const mailer = createMailer(config);
+
+  // Personal API keys live in the backend's database. A new password must stop
+  // keys created under the old one, also when the reset happened here by email.
+  async function revokeApiKeys(email) {
+    if (!config.appDb) return 0;
+    try {
+      const result = await client.db(config.appDb).collection("app_api_keys")
+        .updateMany({ username: email, revoked_at: null }, { $set: { revoked_at: new Date() } });
+      return result.modifiedCount;
+    } catch (error) {
+      console.error("could not revoke API keys after a password reset:", error?.message ?? error);
+      return 0;
+    }
+  }
+  // Called by Better Auth (see auth.js) after a password reset / a verified address.
+  config.onPasswordReset = async (user) => {
+    await onboarding.clearFailures(user.email);
+    const keys = await revokeApiKeys(user.email);
+    await onboarding.record("password.reset", { email: user.email, details: { api_keys_revoked: keys } });
+  };
+  config.onEmailVerified = async (user) => {
+    await onboarding.record("email.verified", { email: user.email });
+  };
   // Transactions need a replica set or sharded cluster (MongoDB Atlas always is).
   // A standalone server (local development) gets no transactions.
   const hello = await client.db("admin").command({ hello: 1 });
   const transactions = Boolean(hello.setName || hello.msg === "isdbgrid");
   const auth = createAuth(config, db, transactions ? client : undefined);
-  const onboarding = new Onboarding(db, config);
   await onboarding.ensureIndexes();
   const authContext = await auth.$context;
-  if (config.emailCode) {
-    // Every existing account also gets the emailed code from now on.
-    await db.collection("user").updateMany({ twoFactorEnabled: { $ne: true } }, { $set: { twoFactorEnabled: true } });
+  // Three roles (user, admin, manager): rename the roles of the earlier five-role model.
+  for (const [from, to] of Object.entries(LEGACY_ROLES)) {
+    await db.collection("user").updateMany({ role: from }, { $set: { role: to } });
   }
+  await onboarding.migrateRoles();
+  // Two-step sign-in was removed (standard Better Auth email + password flow).
+  // Clear the flag left on accounts by the earlier version; Better Auth without the
+  // two-factor plugin ignores it, but the admin console should not show it.
+  await db.collection("user").updateMany({ twoFactorEnabled: { $exists: true } }, { $unset: { twoFactorEnabled: "" } });
 
   // Same-origin check for the public onboarding POSTs (Better Auth does its
   // own for its endpoints).
@@ -121,13 +153,22 @@ export async function createApp(config = loadConfig()) {
     return result;
   }
 
-  async function requireAdminSession(headers, allowed = ["admin"]) {
+  async function requireAdminSession(headers, allowed = ADMIN_ROLES) {
     const result = await sessionFor(headers);
     if (!result) throw new OnboardingError(401, "unauthenticated", "Sign in again.");
-    if (!allowed.includes(result.user.role)) {
+    if (!allowed.includes(normalizeRole(result.user.role))) {
       throw new OnboardingError(403, "forbidden", "Administrators only.");
     }
     return result;
+  }
+
+  // Admins and managers are only created, changed, suspended, reset or signed
+  // out by a manager. The backend applies the same rule before it calls us;
+  // this is the second lock.
+  function requireManagerFor(actor, role, what) {
+    if (PRIVILEGED_ROLES.includes(normalizeRole(role)) && normalizeRole(actor.role) !== TOP_ROLE) {
+      throw new OnboardingError(403, "forbidden", `Only a manager can ${what}.`);
+    }
   }
 
   async function userByEmail(email) {
@@ -141,9 +182,9 @@ export async function createApp(config = loadConfig()) {
       id: user.id,
       email: user.email,
       name: user.name,
-      role: user.role || "analyst",
+      role: normalizeRole(user.role || DEFAULT_ROLE),
       banned: Boolean(user.banned),
-      two_factor: Boolean(user.twoFactorEnabled),
+      email_verified: Boolean(user.emailVerified),
       created_at: user.createdAt ? new Date(user.createdAt).toISOString() : null,
     };
   }
@@ -169,13 +210,38 @@ export async function createApp(config = loadConfig()) {
     }
 
     if (path === "/internal/invites" && req.method === "GET") {
-      await requireAdminSession(headers, ["admin", "manager"]);
+      await requireAdminSession(headers, CONSOLE_ROLES);
       return json(res, 200, { invites: await onboarding.listInvites() });
     }
 
     if (path === "/internal/invites" && req.method === "POST") {
       const { user } = await requireAdminSession(headers);
-      return json(res, 201, await onboarding.createInvite({ name: body.name, role: body.role, createdBy: user.email }));
+      requireManagerFor(user, body.role, "invite an admin or a manager");
+      const invite = await onboarding.createInvite({ name: body.name, role: body.role, email: body.email || null, createdBy: user.email });
+      // An invite that names an address is emailed to it when mail can be sent.
+      let emailed = false;
+      if (invite.email && config.emailLinks) {
+        try {
+          await mailer.link({ kind: "invite", to: invite.email, name: invite.name, url: invite.url, minutes: config.inviteHours * 60 });
+          emailed = true;
+        } catch (error) {
+          console.error("invite email failed:", error?.message ?? error);
+        }
+      }
+      return json(res, 201, { ...invite, emailed });
+    }
+
+    if (path === "/internal/events" && req.method === "POST") {
+      await requireAdminSession(headers, CONSOLE_ROLES);
+      return json(res, 200, await onboarding.listEvents({
+        page: body.page, pageSize: body.page_size, email: body.email, action: body.action,
+        dateFrom: body.date_from, dateTo: body.date_to,
+      }));
+    }
+
+    if (path === "/internal/events/summary" && req.method === "POST") {
+      await requireAdminSession(headers, CONSOLE_ROLES);
+      return json(res, 200, await onboarding.summarizeEvents(body.days));
     }
 
     const inviteMatch = path.match(/^\/internal\/invites\/([a-f0-9]{24})$/);
@@ -186,28 +252,75 @@ export async function createApp(config = loadConfig()) {
     }
 
     if (path === "/internal/users" && req.method === "GET") {
-      await requireAdminSession(headers, ["admin", "manager"]);
+      await requireAdminSession(headers, CONSOLE_ROLES);
       const result = await auth.api.listUsers({ headers, query: { limit: 500, sortBy: "createdAt", sortDirection: "desc" } });
+      // Last sign-in and signed-in devices per person, counted in MongoDB.
+      const now = new Date();
+      const sessionStats = new Map();
+      for (const row of await db.collection("session").aggregate([{ $group: {
+        _id: "$userId",
+        last: { $max: "$createdAt" },
+        active: { $sum: { $cond: [{ $gt: ["$expiresAt", now] }, 1, 0] } },
+      } }]).toArray()) {
+        sessionStats.set(String(row._id), row);
+      }
+      const lastLogins = new Map();
+      for (const row of await onboarding.events.aggregate([
+        { $match: { action: { $in: ["login.success", "login.passkey", "login.sso", "invite.accept"] }, email: { $ne: null } } },
+        { $group: { _id: "$email", last: { $max: "$at" } } },
+      ]).toArray()) {
+        lastLogins.set(row._id, row.last);
+      }
       const passkeys = new Map();
       for (const row of !config.passkeys ? [] : await db.collection("passkey").aggregate([{ $group: { _id: "$userId", n: { $sum: 1 } } }]).toArray()) {
         passkeys.set(String(row._id), row.n);
       }
       return json(res, 200, {
-        users: (result?.users ?? []).map((u) => ({ ...publicUser(u), passkeys: passkeys.get(String(u.id)) ?? 0 })),
+        users: (result?.users ?? []).map((u) => {
+          const stats = sessionStats.get(String(u.id));
+          const last = [lastLogins.get(u.email), stats?.last].filter(Boolean).map((d) => new Date(d).getTime());
+          return {
+            ...publicUser(u),
+            passkeys: passkeys.get(String(u.id)) ?? 0,
+            active_sessions: stats?.active ?? 0,
+            last_login_at: last.length ? new Date(Math.max(...last)).toISOString() : null,
+          };
+        }),
       });
     }
 
-    const userAction = path.match(/^\/internal\/users\/(role|ban|unban|revoke-sessions|reset-link|reset-mfa)$/);
+    const userAction = path.match(/^\/internal\/users\/(role|ban|unban|revoke-sessions|reset-link|sessions)$/);
     if (userAction && req.method === "POST") {
       const { user: admin } = await requireAdminSession(headers);
       const target = await userByEmail(body.email);
       const action = userAction[1];
       const ip = clientIp(req);
+      const own = target.id === admin.id;
+
+      if (action === "sessions") {
+        // Signed-in devices of one person. The token never leaves this service.
+        if (!own) requireManagerFor(admin, target.role, "see an admin's or a manager's sessions");
+        const now = Date.now();
+        const sessions = (await authContext.internalAdapter.listSessions(target.id))
+          .filter((s) => new Date(s.expiresAt).getTime() > now)
+          .map((s) => ({
+            id: createHash("sha256").update(String(s.token)).digest("hex").slice(0, 12),
+            created_at: s.createdAt ? new Date(s.createdAt).toISOString() : null,
+            expires_at: s.expiresAt ? new Date(s.expiresAt).toISOString() : null,
+            ip: s.ipAddress || null,
+            user_agent: s.userAgent ? String(s.userAgent).slice(0, 200) : null,
+          }));
+        return json(res, 200, { sessions });
+      }
+
+      if (own) throw new OnboardingError(400, "self_change", "You can't change your own account here.");
+      requireManagerFor(admin, target.role, "change an admin's or a manager's account");
 
       if (action === "role") {
         if (!ROLES.includes(body.role)) throw new OnboardingError(422, "invalid_role", "Unknown role.");
+        requireManagerFor(admin, body.role, "assign the admin and manager roles");
         await auth.api.setRole({ headers, body: { userId: target.id, role: body.role } });
-        await onboarding.record("user.role", { email: target.email, actor: admin.email, ip, details: { role: body.role } });
+        await onboarding.record("user.role", { email: target.email, actor: admin.email, ip, details: { from: normalizeRole(target.role), role: body.role } });
         return json(res, 200, { ok: true });
       }
       if (action === "ban") {
@@ -223,19 +336,6 @@ export async function createApp(config = loadConfig()) {
       if (action === "revoke-sessions") {
         await auth.api.revokeUserSessions({ headers, body: { userId: target.id } });
         await onboarding.record("user.sessions_revoke", { email: target.email, actor: admin.email, ip });
-        return json(res, 200, { ok: true });
-      }
-      if (action === "reset-mfa") {
-        // Lost phone: remove the authenticator, backup codes and passkeys, and
-        // sign the person out everywhere. They sign in with their password and
-        // can set up MFA again in Settings.
-        const where = [{ field: "userId", value: target.id }];
-        await authContext.adapter.deleteMany({ model: "twoFactor", where });
-        if (config.passkeys) await authContext.adapter.deleteMany({ model: "passkey", where });
-        // With emailed codes the second step stays on (by email).
-        await authContext.internalAdapter.updateUser(target.id, { twoFactorEnabled: Boolean(config.emailCode) });
-        await authContext.internalAdapter.deleteUserSessions(target.id);
-        await onboarding.record("user.mfa_reset", { email: target.email, actor: admin.email, ip });
         return json(res, 200, { ok: true });
       }
       // reset-link
@@ -260,7 +360,9 @@ export async function createApp(config = loadConfig()) {
         providers: enabledProviders(config),
         self_signup: Boolean(config.selfSignup),
         passkeys: Boolean(config.passkeys),
-        email_code: Boolean(config.emailCode),
+        // "Forgot password?" by email, and whether a new address must be confirmed first.
+        password_reset: Boolean(config.emailLinks),
+        email_verification: Boolean(config.emailVerification),
       });
     }
 
@@ -294,8 +396,10 @@ export async function createApp(config = loadConfig()) {
       const password = validatePassword(body.password);
       const invite = await onboarding.claimInvite(body.token, email);
       const name = cleanName(body.name) || invite.name;
+      // An invite emailed to this exact address proves the person owns the inbox.
+      const proven = Boolean(invite.email) && invite.email === email;
       try {
-        await auth.api.createUser({ body: { email, password, name, role: invite.role } });
+        await auth.api.createUser({ body: { email, password, name, role: invite.role, data: proven ? { emailVerified: true } : undefined } });
       } catch (error) {
         await onboarding.releaseInvite(invite._id);
         const message = String(error?.body?.message ?? error?.message ?? "");
@@ -305,6 +409,11 @@ export async function createApp(config = loadConfig()) {
         throw error;
       }
       await onboarding.record("invite.accept", { email, ip, details: { role: invite.role } });
+      if (config.emailVerification && !proven) {
+        // The address is not proven yet: send the verification link instead of signing in.
+        await auth.api.sendVerificationEmail({ body: { email, callbackURL: "/verify-email" } });
+        return json(res, 200, { verify_email: true, email });
+      }
       // Sign the new user in straight away.
       const response = await auth.api.signInEmail({
         body: { email, password },
@@ -353,12 +462,10 @@ export async function createApp(config = loadConfig()) {
   // Endpoints the browser must not call directly. Account administration goes
   // through the backend (/api/admin/*), which forwards to /internal/*.
   const BLOCKED = [/^\/api\/auth\/admin\//, /^\/api\/auth\/delete-user/,
-    // The emailed code is a workspace rule, so people cannot switch it off.
-    ...(config.emailCode ? [/^\/api\/auth\/two-factor\/disable/] : []),
-    // Only the passwordless sign-in part of the email-code plugin is used.
-    /^\/api\/auth\/email-otp\/(check-verification-otp|verify-email|request-password-reset|reset-password|request-email-change|change-email)/,
     /^\/api\/auth\/forget-password\//,
-    /^\/api\/auth\/change-email/, /^\/api\/auth\/request-password-reset/, /^\/api\/auth\/reset-password/,
+    /^\/api\/auth\/change-email/,
+    // "Forgot password" by email needs a way to send the link.
+    ...(config.emailLinks ? [] : [/^\/api\/auth\/request-password-reset/, /^\/api\/auth\/reset-password/]),
     ...(config.selfSignup ? [] : [/^\/api\/auth\/sign-up\//])];
 
   async function handleBetterAuth(req, res, url) {
@@ -366,19 +473,11 @@ export async function createApp(config = loadConfig()) {
       return fail(res, 404, "not_found", "Not found.");
     }
     const body = req.method === "GET" || req.method === "HEAD" ? undefined : await readBody(req);
-    if (url.pathname === "/api/auth/email-otp/send-verification-otp") {
-      let type = null;
-      try {
-        type = parseJson(body).type;
-      } catch {
-        type = null;
-      }
-      if (type !== "sign-in") return fail(res, 400, "bad_request", "Only sign-in codes can be requested.");
-    }
     const signIn = url.pathname === "/api/auth/sign-in/email" && req.method === "POST";
     const signUp = url.pathname === "/api/auth/sign-up/email" && req.method === "POST";
     let email = null;
-    if (signIn || signUp) {
+    const resetRequest = url.pathname === "/api/auth/request-password-reset" && req.method === "POST";
+    if (signIn || signUp || resetRequest) {
       try {
         email = String(parseJson(body).email ?? "").trim().toLowerCase() || null;
       } catch {
@@ -407,25 +506,34 @@ export async function createApp(config = loadConfig()) {
 
     if (signIn && email) {
       if (response.status === 200) {
-        // The password was right. With MFA on, no session exists yet: the
-        // response asks for the second step (twoFactorRedirect).
-        let pending = false;
-        try {
-          pending = Boolean((await response.clone().json())?.twoFactorRedirect);
-        } catch {
-          pending = false;
-        }
         await onboarding.clearFailures(email);
-        await onboarding.record(pending ? "login.mfa_required" : "login.success", { email, ip: clientIp(req) });
+        await onboarding.record("login.success", { email, ip: clientIp(req) });
       } else if (response.status === 401 || response.status === 403) {
-        const nowLocked = await onboarding.registerFailure(email);
-        await onboarding.record(nowLocked ? "login.lockout" : "login.failed", { email, ip: clientIp(req) });
+        let code = null;
+        try {
+          code = (await response.clone().json())?.code ?? null;
+        } catch {
+          code = null;
+        }
+        if (code === "EMAIL_NOT_VERIFIED") {
+          // The password was right; the address is not proven yet. Not a guess: no lockout.
+          await onboarding.record("login.unverified", { email, ip: clientIp(req) });
+        } else {
+          const nowLocked = await onboarding.registerFailure(email);
+          await onboarding.record(nowLocked ? "login.lockout" : "login.failed", { email, ip: clientIp(req) });
+        }
       }
     }
-    if (response.status === 200 && ["/api/auth/two-factor/verify-totp", "/api/auth/two-factor/verify-backup-code",
-      "/api/auth/two-factor/verify-otp", "/api/auth/sign-in/email-otp",
-      "/api/auth/passkey/verify-authentication"].includes(url.pathname)) {
-      await onboarding.record(url.pathname.includes("passkey") ? "login.passkey" : "login.mfa_success", { ip: clientIp(req) });
+    if (resetRequest && email) {
+      // Recorded whether or not the address has an account (the answer is the same either way).
+      await onboarding.record("password.reset_requested", { email, ip: clientIp(req) });
+    }
+    const social = url.pathname.match(/^\/api\/auth\/callback\/([a-z0-9-]+)$/);
+    if (social && (response.headers.getSetCookie?.() ?? []).some((cookie) => cookie.includes("session_token="))) {
+      await onboarding.record("login.sso", { ip: clientIp(req), details: { provider: social[1] } });
+    }
+    if (response.status === 200 && url.pathname === "/api/auth/passkey/verify-authentication") {
+      await onboarding.record("login.passkey", { ip: clientIp(req) });
     }
     if (url.pathname === "/api/auth/sign-up/email" && response.status === 200) {
       await onboarding.record("signup", { email: email ?? null, ip: clientIp(req) });
@@ -468,6 +576,7 @@ export async function createApp(config = loadConfig()) {
     auth,
     db,
     onboarding,
+    config,
     async close() {
       await new Promise((resolve) => server.close(resolve));
       await client.close();
@@ -477,6 +586,21 @@ export async function createApp(config = loadConfig()) {
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   const config = loadConfig();
+  const mailVia = config.brevo ? "Brevo" : "SMTP";
+  const smtpProblem = config.brevo ? await checkBrevo(config.brevo) : config.smtp ? await checkSmtp(config.smtp) : null;
+  if (smtpProblem) {
+    if (config.emailVerification && config.emailVerificationExplicit) {
+      // The operator asked for verification: keep it, and say loudly why links don't arrive.
+      console.warn(`[email] ${mailVia} check failed (${smtpProblem}). EMAIL_VERIFICATION=true, so new addresses cannot be confirmed until the email settings are fixed.`);
+    } else {
+      // Mail cannot be sent: don't offer flows that depend on it, so nobody waits for a link
+      // that never comes. Administrators can still issue password links (Admin console).
+      config.emailVerification = false;
+      config.emailLinks = false;
+      console.warn(`[email] ${mailVia} check failed (${smtpProblem}).`);
+      console.warn("[email] Email verification and \"Forgot password?\" emails are off until the email settings are fixed and the service restarts.");
+    }
+  } else if (config.brevo || config.smtp) console.log(`[email] sending through ${mailVia}`);
   const app = await createApp(config);
   app.server.listen(config.port, config.host, () => {
     console.log(`auth-service listening on http://${config.host}:${config.port}`);

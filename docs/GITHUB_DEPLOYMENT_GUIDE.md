@@ -32,7 +32,7 @@ git ls-files | grep -Ei '(^|/)\.env($|\.)' | grep -v '\.env\.example$'    # must
 
 | Part | Target | Prepared in |
 |---|---|---|
-| Backend (FastAPI) | Render, Docker | `render.yaml` service `queryable-chatbot-api`, `Dockerfile` |
+| Backend (FastAPI) | Render, Docker | `render.yaml` service `intentbot-api`, `Dockerfile` |
 | Auth service (Better Auth) | Render, Docker | `render.yaml` service `intentbot-auth`, `auth-service/Dockerfile` |
 | Frontend (Next.js) | Cloudflare Workers via OpenNext | `openui_test/wrangler.jsonc`; build with `BACKEND_URL` and `AUTH_URL` |
 | Database | MongoDB Atlas (new database names) | FRESH_DEPLOYMENT_AND_DATA_RESET.md |

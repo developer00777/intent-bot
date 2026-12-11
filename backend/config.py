@@ -38,11 +38,6 @@ def _list(name, default=""):
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
-def _default_cookie_secure():
-    frontend = os.getenv("FRONTEND_URL", "http://localhost:3000").lower()
-    return not frontend.startswith(("http://localhost", "http://127.0.0.1"))
-
-
 @dataclass(frozen=True)
 class Settings:
     # MongoDB
@@ -105,13 +100,9 @@ class Settings:
     jev_timeout_seconds: float = _float("JEV_TIMEOUT_SECONDS", 8)
     jev_min_confidence: float = _float("JEV_MIN_CONFIDENCE", 0.6)
 
-    # Authentication provider:
-    #   better_auth - production. Sign-in, sessions and accounts are handled by
-    #                 the Better Auth service (auth-service/); this backend asks
-    #                 it who the session cookie belongs to.
-    #   local       - the original built-in username/password login (development
-    #                 and the automated tests).
-    auth_provider: str = os.getenv("AUTH_PROVIDER", "local").strip().lower()
+    # Authentication: sign-in, sessions and accounts are handled by the Better
+    # Auth service (auth-service/). The backend asks it who a session cookie
+    # belongs to, authenticated with AUTH_INTERNAL_SECRET.
     auth_service_url: str = os.getenv("AUTH_SERVICE_URL", "http://127.0.0.1:4000").rstrip("/")
     auth_internal_secret: str = os.getenv("AUTH_INTERNAL_SECRET", "")
     # How long a verified Better Auth session is trusted before asking again.
@@ -123,22 +114,8 @@ class Settings:
     # Off by default: a fresh deployment starts with an empty library.
     seed_sample_projects: bool = _bool("SEED_SAMPLE_PROJECTS", False)
 
-    session_cookie_name: str = os.getenv("SESSION_COOKIE_NAME", "qc_session")
-    session_ttl_minutes: int = _int("SESSION_TTL_MINUTES", 480)
-    session_idle_minutes: int = _int("SESSION_IDLE_MINUTES", 60)
-    # Secure cookies unless the app runs on plain-HTTP localhost.
-    cookie_secure: bool = _bool("COOKIE_SECURE", _default_cookie_secure())
-    login_max_attempts: int = _int("LOGIN_MAX_ATTEMPTS", 5)
-    login_lockout_seconds: int = _int("LOGIN_LOCKOUT_SECONDS", 300)
-    # Failed logins for one username from ANY address before it is locked
-    # (stops password guessing that rotates IP addresses).
-    login_max_attempts_per_account: int = _int("LOGIN_MAX_ATTEMPTS_PER_ACCOUNT", 10)
-    # Self-service sign-up from the login page. Off by default: accounts are
-    # issued by an administrator (Admin console or scripts/create_user.py).
-    allow_signup: bool = _bool("ALLOW_SIGNUP", False)
     # Interactive /docs and /openapi.json; keep off in production.
     expose_api_docs: bool = _bool("EXPOSE_API_DOCS", False)
-    signup_max_per_hour: int = _int("SIGNUP_MAX_PER_HOUR", 5)
     # Chat and /ask requests per user per minute (protects LLM spend).
     chat_requests_per_minute: int = _int("CHAT_REQUESTS_PER_MINUTE", 20)
 
@@ -203,7 +180,8 @@ def openrouter_routing(model):
 INTERNAL_COLLECTIONS = frozenset(
     {"app_users", "app_sessions", "chat_threads", "audit_log", "app_api_keys", "app_usage", "app_feedback",
      "app_artifacts", "app_datasets", "app_dataset_edits", "app_projects", "app_catalog_meta", "agent_query_log",
-     "security_log", "app_dataset_versions", "app_monitors", "app_saved_questions"}
+     "security_log", "app_dataset_versions", "app_monitors", "app_saved_questions",
+     "app_query_events", "app_import_jobs", "app_dataset_files.files", "app_dataset_files.chunks"}
 )
 
 
@@ -219,12 +197,8 @@ def production_problems(config=None):
     if config.app_env != "production":
         return []
     problems = []
-    if config.auth_provider != "better_auth":
-        problems.append("AUTH_PROVIDER must be better_auth (invite-only accounts).")
-    elif len(config.auth_internal_secret) < 32:
+    if len(config.auth_internal_secret) < 32:
         problems.append("AUTH_INTERNAL_SECRET must be set to 32+ random characters.")
-    if config.allow_signup:
-        problems.append("ALLOW_SIGNUP must be false.")
     if config.mongodb_db in NON_PRODUCTION_DATABASES:
         problems.append(f"MONGODB_DB '{config.mongodb_db}' is a development/test database; use a fresh one.")
     if config.seed_sample_projects:

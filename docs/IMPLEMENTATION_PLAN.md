@@ -10,8 +10,8 @@ Legend: ✅ done and verified · ⏸ deferred by the owner · ➖ not done (reas
 | 4 | Forgot password without email (admin-issued link) | ✅ | `/reset-password` page, Admin → Users → Password link |
 | 5 | Professional sign-in page (centred card, SSO buttons, no showcase panel) | ✅ | `openui_test/src/components/auth-screen.tsx`, `auth-pro.css` |
 | 6 | Optional Google / Microsoft SSO for invited users | ✅ code + tests; needs client ids to switch on | `auth-service/src/auth.js` |
-| 7 | Backend trusts Better Auth sessions; local provider kept for dev/tests | ✅ | `backend/better_auth.py`, `backend/auth.py` |
-| 8 | Roles admin / manager / analyst, server-side | ✅ | `backend/admin.py`, `auth-service/src/auth.js` |
+| 7 | Backend trusts Better Auth sessions; the old local login was removed | ✅ | `backend/better_auth.py`, `backend/auth.py` |
+| 8 | Five roles (Viewer, Analyst, Data Manager, Admin, Super Admin), server-side (`backend/permissions.py`) | ✅ | `backend/admin.py`, `auth-service/src/auth.js` |
 | 9 | Role-aware sidebar | ✅ | `openui_test/src/components/app-sidebar.tsx` |
 | 10 | Data isolation fixes (agent map, A2A tasks, PII on secondary reads, staging names, private uploads) | ✅ | SECURITY_REVIEW.md |
 | 11 | Prompt-injection and remote-image defences in generated UI | ✅ | `backend/openui_engine.py` |

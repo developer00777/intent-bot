@@ -106,13 +106,24 @@ There is no built-in data. Each person uploads their own CSV or Excel datacards 
 
 ### 5. Run the app
 
-**Terminal 1: backend**
+**Terminal 1: sign-in service (Better Auth)**
+
+```bash
+cd auth-service
+npm install
+cp .env.example .env      # set BETTER_AUTH_SECRET and AUTH_INTERNAL_SECRET (openssl rand -base64 32, one each)
+node --env-file=.env src/server.js
+```
+
+Put the same `AUTH_INTERNAL_SECRET` in the root `.env`, with `AUTH_SERVICE_URL=http://127.0.0.1:4000`.
+
+**Terminal 2: backend**
 
 ```bash
 uvicorn backend.main:app --reload
 ```
 
-**Terminal 2: frontend**
+**Terminal 3: frontend**
 
 ```bash
 cd openui_test
@@ -120,17 +131,21 @@ npm install
 npm run dev
 ```
 
-Open **<http://localhost:3000>**, click **Create account**, and start asking questions.
+Open **<http://localhost:3000>** and sign in. With `SELF_SIGNUP=true` in `auth-service/.env` anyone can click **Create account** (they become a User with an empty private workspace); otherwise accounts come from invite links.
 
-> **Windows shortcut:** `powershell -ExecutionPolicy Bypass -File start.ps1` starts MongoDB, the backend and the frontend, then opens the browser. If MongoDB will not start, run `scripts\start-mongodb.ps1` once as administrator.
+> **Windows shortcut:** `powershell -ExecutionPolicy Bypass -File start.ps1` starts MongoDB, the sign-in service, the backend and the frontend, then opens the browser. `start-fresh.ps1` does the same on new empty databases and creates `auth-service\.env` with fresh secrets. If MongoDB will not start, run `scripts\start-mongodb.ps1` once as administrator.
 
-To create a user from the command line instead (for example an admin):
+**The first Manager** (full access) is never "whoever registers first". Create it from the server shell:
 
 ```bash
-python -m scripts.create_user admin --role admin
+cd auth-service
+# a one-time invite link (the person chooses their own password)
+node --env-file=.env scripts/invite-admin.js --name "Your Name" --email you@company.com
+# or promote an account that already exists
+node --env-file=.env scripts/bootstrap-manager.js --email you@company.com
 ```
 
-Admins see **Admin console** in the sidebar, where they can add more users. To fill the Artifacts library from conversations saved before it existed, run `python -m scripts.backfill_artifacts` once (`--dry-run` shows what it would add).
+There are three roles: **User**, **Admin** and **Manager** (full access). Admins and Managers see **Admin console** in the sidebar (people, roles, analytics, audit log). Roles are described in [`docs/USER_ROLES_AND_PERMISSIONS.md`](docs/USER_ROLES_AND_PERMISSIONS.md), sign-in setup (Google, email) in [`docs/SIGN_IN_SETUP_AND_USAGE.md`](docs/SIGN_IN_SETUP_AND_USAGE.md). To fill the Artifacts library from conversations saved before it existed, run `python -m scripts.backfill_artifacts` once (`--dry-run` shows what it would add).
 
 ---
 
@@ -141,13 +156,13 @@ cp .env.example .env              # set OPENROUTER_API_KEY
 docker compose up --build -d      # MongoDB + backend + frontend
 ```
 
-MongoDB is published on `127.0.0.1:27017` (set `MONGO_PORT` in `.env` if that port is taken). Then open <http://localhost:3000>. To create an admin user inside the container:
+MongoDB is published on `127.0.0.1:27017` (set `MONGO_PORT` in `.env` if that port is taken). Then open <http://localhost:3000>. To create the first Manager inside the containers:
 
 ```bash
-docker compose exec backend python -m scripts.create_user admin --role admin
+docker compose exec auth node scripts/invite-admin.js --name "Your Name" --email you@company.com
 ```
 
-For production, keep `ALLOW_SIGNUP=false` (the default) and `COOKIE_SECURE=true` (the default unless `FRONTEND_URL` is plain-HTTP localhost), put HTTPS in front, and set `MONGODB_READONLY_URI` to a MongoDB user with only the `read` role so model-generated queries cannot write even in theory. See [`docs/security/SECURITY_AUDIT_REPORT.md`](docs/security/SECURITY_AUDIT_REPORT.md).
+For production keep `SELF_SIGNUP=false` unless you want open registration, set up Brevo or `SMTP_*` so "Forgot password?" can email its link, put HTTPS in front (cookies are then `Secure` automatically), and set `MONGODB_READONLY_URI` to a MongoDB user with only the `read` role so model-generated queries cannot write even in theory. See [`docs/security/SECURITY_AUDIT_REPORT.md`](docs/security/SECURITY_AUDIT_REPORT.md).
 
 ---
 
@@ -161,13 +176,13 @@ For production, keep `ALLOW_SIGNUP=false` (the default) and `COOKIE_SECURE=true`
 
 1. **Atlas:** create a free cluster, a database user, and allow network access from `0.0.0.0/0`. No data needs loading: people upload their own datacards.
 2. **Render:** Dashboard → New → Blueprint → pick this repo. Fill in `MONGODB_URI`, `OPENROUTER_API_KEY` and `FRONTEND_URL` (the Cloudflare URL from step 3; update it after the first deploy).
-3. **Cloudflare:** the GitHub workflow does not deploy automatically; run **Actions → Deploy to Cloudflare → Run workflow** after adding the `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` secrets. Alternatively, with **Git builds**: connect this repo to a Worker named `intent-bot` (the `name` in both `wrangler.jsonc` files must match the Worker name in the dashboard) with Root directory `/`, no build command, and deploy command `npx wrangler deploy`. The root [`wrangler.jsonc`](wrangler.jsonc) builds `openui_test/` with OpenNext and deploys it. The `/api/*` rewrite is fixed at build time, so add a build variable `BACKEND_URL` set to your Render URL (it defaults to `https://queryable-chatbot-api.onrender.com`).
+3. **Cloudflare:** the GitHub workflow does not deploy automatically; run **Actions → Deploy to Cloudflare → Run workflow** after adding the `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` secrets. Alternatively, with **Git builds**: connect this repo to a Worker named `intent-bot` (the `name` in both `wrangler.jsonc` files must match the Worker name in the dashboard) with Root directory `/`, no build command, and deploy command `npx wrangler deploy`. The root [`wrangler.jsonc`](wrangler.jsonc) builds `openui_test/` with OpenNext and deploys it. The `/api/*` rewrite is fixed at build time, so add a build variable `BACKEND_URL` set to your Render URL (it defaults to `https://intentbot-api.onrender.com`).
 
    **Or deploy from your machine:**
    ```bash
    cd openui_test
    npx wrangler login
-   BACKEND_URL=https://queryable-chatbot-api.onrender.com npm run cf:deploy
+   BACKEND_URL=https://intentbot-api.onrender.com npm run cf:deploy
    ```
 
 The free Render service sleeps after ~15 minutes idle; the first request afterwards takes 30–60 s.
@@ -206,10 +221,11 @@ All settings live in `.env` and are documented in [`.env.example`](.env.example)
 | `AGENT_MODEL` / `OPENUI_MODEL` | `google/gemini-2.5-flash` | Any OpenRouter model ID |
 | `QUERYABLE_COLLECTIONS` | *(all)* | Allowlist of collections the bot may read |
 | `JEV_ENABLED` | `true` | Use Jev for routing (falls back to LangChain) |
-| `ALLOW_SIGNUP` | `false` | Show self-service sign-up (keep off on shared deployments) |
+| `AUTH_SERVICE_URL` | `http://127.0.0.1:4000` | Where the backend reaches the Better Auth service |
+| `AUTH_INTERNAL_SECRET` | — | **Required.** Shared with `auth-service/.env`; 32+ random characters |
 | `SELF_SERVICE_PLANS` | `false` | Let users pick their own plan (demo only; otherwise admins assign plans) |
 | `CHAT_REQUESTS_PER_MINUTE` | `20` | Chat / ask requests per user per minute (`0` = no limit) |
-| `LOGIN_MAX_ATTEMPTS_PER_ACCOUNT` | `10` | Failed logins for one username from any address before it is locked |
+| `LOGIN_MAX_FAILURES_PER_ACCOUNT` | `10` | Set in `auth-service/.env`: failed sign-ins for one email before it is locked for `LOGIN_LOCKOUT_MINUTES` (15) |
 | `MONGODB_READONLY_URI` | — | Read-only MongoDB user for model-generated queries and schema sampling |
 | `GRAPHITI_ENABLED` | `false` | Add Graphiti/Neo4j context (needs Neo4j + `pip install graphiti-core neo4j`) |
 | `LANGFUSE_*` | — | Optional tracing |
@@ -294,7 +310,8 @@ Intent-Bot/
 │   ├── src/components/      chat UI, charts, tools, globe
 │   └── scripts/             OpenUI validator (also used by the backend)
 ├── mcp_server/              MCP server exposing the data tools to other agents
-├── scripts/                 data importers, create_user, benchmarks
+├── auth-service/            Better Auth sign-in service (Node): accounts, sessions, roles, invites
+├── scripts/                 data importers, production setup, security probes, benchmarks
 ├── tests/                   pytest suite
 ├── data/                    sample CSV datasets
 ├── docs/architecture.md
@@ -318,8 +335,9 @@ Intent-Bot/
 
 ## Production setup (invite-only accounts, fresh data)
 
-Production uses the Better Auth service in `auth-service/` (invite links, roles admin / manager /
-analyst, optional Google or Microsoft sign-in) and new, empty databases. Start here:
+Every environment uses the Better Auth service in `auth-service/` (email + password sign-in with
+emailed password reset, optional Google or Microsoft sign-in, invite links, three roles: User, Admin
+and Manager). Production starts on new, empty databases. Start here:
 
 * `docs/FRESH_DEPLOYMENT_AND_DATA_RESET.md` – step by step, plus `scripts/init_production.py` and `scripts/reset_app_data.py`
 * `docs/BETTER_AUTH_DESIGN.md`, `docs/USER_ROLES_AND_PERMISSIONS.md`, `docs/SECURITY_REVIEW.md`

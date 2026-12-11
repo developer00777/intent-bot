@@ -18,7 +18,8 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from backend.auth import require_session_user, require_user
+from backend import permissions
+from backend.auth import require_user
 from backend.db import db
 from backend.observability import logger
 from backend.threads import get_owned, message_text
@@ -100,7 +101,7 @@ def _public(doc):
 
 
 @router.put("")
-def rate(payload: Rating, user=Depends(require_user)):
+def rate(payload: Rating, user=Depends(permissions.require("feedback:create"))):
     unknown = set(payload.reasons) - set(REASONS)
     if unknown:
         raise HTTPException(status_code=400, detail={"code": "bad_reason", "message": "Unknown feedback reason."})
@@ -150,10 +151,7 @@ def thread_ratings(thread_id: str, user=Depends(require_user)):
 
 
 @router.get("/summary")
-def summary(user=Depends(require_session_user)):
-    if user.get("role") not in ("admin", "manager"):
-        raise HTTPException(status_code=403, detail={"code": "forbidden", "message": "Managers and administrators only."})
-
+def summary(user=Depends(permissions.require("feedback:read", session_only=True))):
     totals = {row["_id"]: row["count"] for row in feedback.aggregate(
         [{"$group": {"_id": "$rating", "count": {"$sum": 1}}}]
     )}

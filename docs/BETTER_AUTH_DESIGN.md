@@ -1,21 +1,38 @@
 # Better Auth design
 
-Status: **implemented** (`auth-service/`, `backend/better_auth.py`, frontend sign-in, invite and reset pages).
-Verified by `auth-service/test/*.test.js` (17 tests), `tests/test_better_auth_mode.py` and the live
-end-to-end run `scripts/e2e_better_auth.py` (see TESTING_REPORT.md).
+Status: **implemented and tested**. Code: `auth-service/` (Better Auth 1.7.29 with the official MongoDB
+adapter), `backend/better_auth.py`, and the frontend sign-in, invite, verify and reset pages.
+Verified by `auth-service/test/*.test.js`, `tests/test_better_auth_mode.py`, `tests/test_permissions.py`
+and the live end-to-end run `scripts/e2e_better_auth.py` (see TESTING_REPORT.md).
 
+Everything here follows the official documentation at https://www.better-auth.com/docs. There is no
+other sign-in system in the repository: the old built-in username/password login was removed.
 
-> **Sign-in today:** email -> 6-digit emailed code (`EMAIL_CODE_SIGNIN=true`, Better Auth `emailOTP`
-> plugin); a password is optional and then followed by the emailed code (`twoFactor` OTP). A correct
-> emailed code marks the address verified. Settings -> Security: set/change password, authenticator
-> app, signed-in devices (sign out one or all others). Setup: `docs/SIGN_IN_SETUP_AND_USAGE.md`.
+## What is switched on
+
+| Better Auth feature | Docs page | Configuration |
+|---|---|---|
+| Email and password | `authentication/email-password` | `emailAndPassword.enabled`, 10–128 characters, scrypt hashing (the default) |
+| Email verification | `concepts/email` | `requireEmailVerification`, `sendOnSignUp`, `sendOnSignIn`, `autoSignInAfterVerification`; on with `EMAIL_VERIFICATION=true` |
+| Forgot / reset password | `authentication/email-password` | `sendResetPassword`, `resetPasswordTokenExpiresIn` (30 min), `revokeSessionsOnPasswordReset`, `onPasswordReset` |
+| Change password | `authentication/email-password` | `POST /api/auth/change-password`, optionally revoking other sessions |
+| Google sign-in | `authentication/google` | `socialProviders.google`; redirect `<FRONTEND_URL>/api/auth/callback/google` |
+| Microsoft sign-in | `authentication/microsoft` | `socialProviders.microsoft` with a tenant id |
+| Account linking | `concepts/users-accounts` | `accountLinking.enabled`, `allowDifferentEmails: false`, `requireLocalEmailVerified: true` |
+| Sessions | `concepts/session-management` | 8 h absolute, no refresh, no cookie cache; list and revoke |
+| Rate limiting | `concepts/rate-limit` | `storage: "database"`, custom rules per endpoint |
+| Admin plugin | `plugins/admin` | five roles with access control; ban, role, sessions |
+| Passkeys (optional) | `plugins/passkey` | only with `PASSKEYS=true` |
+
+**Not installed:** the two-factor plugin and the email-OTP plugin. Better Auth documents both as
+optional; this project uses neither, so a password (or Google) is the whole sign-in.
 
 ## Why a separate service
 
-Better Auth is a TypeScript library; the backend is Python (FastAPI). Running Better Auth inside the
-Cloudflare Worker that serves Next.js was not chosen because MongoDB drivers on Workers are not a
-supported, proven combination for Better Auth's adapter. So Better Auth runs as a small Node 22 service
-(`auth-service/`, ~1 file of routing on `node:http`, no framework, no build step).
+Better Auth is a TypeScript library; the backend is Python (FastAPI). Better Auth therefore runs as a
+small Node 22 service (`auth-service/`, routing on `node:http`, no framework, no build step). It was not
+placed inside the Cloudflare Worker that serves Next.js because a MongoDB driver on Workers is not a
+proven combination for Better Auth's adapter.
 
 ```text
 Browser ──(one origin)──► Next.js frontend
@@ -24,104 +41,81 @@ Browser ──(one origin)──► Next.js frontend
 FastAPI ──GET /internal/session (shared secret, cookie forwarded)──► auth-service
 ```
 
-* The browser only ever talks to the frontend origin, so the session cookie is first-party,
-  `httpOnly`, `SameSite=Lax`, and `Secure` on HTTPS (`__Secure-intentbot.session_token`).
-* The backend never sees a password. It forwards the request's cookie to
-  `GET /internal/session` (authenticated with `AUTH_INTERNAL_SECRET`, compared in constant time)
-  and receives `{user: {id, email, name, role, banned}, session}`.
-* A verified session is cached for `AUTH_SESSION_CACHE_SECONDS` (default 10 s). Ban, role change,
-  sign-out and password reset therefore take effect within 10 seconds, and immediately for the
-  cache entries the backend clears itself (admin actions call `forget_user`).
-* If the auth service is down the backend answers **503 `auth_unavailable`**, never 500 and never
-  "signed in".
-* Users are mirrored into the backend's `app_users` (email as `username`, no password hash) so all
-  existing per-user features (threads, artifacts, API keys, plans, project access) keep working.
+* The browser only talks to the frontend origin, so the session cookie is first-party, `httpOnly`,
+  `SameSite=Lax`, and `Secure` on HTTPS.
+* The backend never sees a password. It forwards the request's cookie to `GET /internal/session`
+  (authenticated with `AUTH_INTERNAL_SECRET`, compared in constant time) and receives the user, role and
+  session.
+* A verified session is cached for `AUTH_SESSION_CACHE_SECONDS` (default 10 s). A suspension, role
+  change, sign-out or password reset therefore applies within 10 seconds, and at once for the entries
+  the backend clears itself after an admin action.
+* If the auth service is down the backend answers **503 `auth_unavailable`**, never "signed in".
+* Users are mirrored into the backend's `app_users` (email as `username`, no password hash), so per-user
+  features (threads, artifacts, API keys, plans, project access, permission overrides) have one key.
 
-## Account lifecycle (no email provider needed)
+## Account lifecycle
 
-There is no public sign-up (`emailAndPassword.disableSignUp`, `/api/auth/sign-up/*` blocked with 404,
-social providers have `disableSignUp: true`).
+1. **First Manager** (full access). From the server shell only:
+   `node --env-file=.env scripts/invite-admin.js --name "Full Name" --email you@company.com`, or
+   `scripts/bootstrap-manager.js --email ...` for an existing account. Registering first gives no
+   privileges.
+2. **Invite.** *Admin console → People → Invite*: a name, a role the inviter may assign, and optionally
+   the person's email (the link is then emailed and only works for that address).
+3. **Accept.** The person opens `/invite#<token>`, confirms their email and chooses a password. An invite
+   bound to their address proves the inbox, so the account starts verified and signed in. Otherwise,
+   with verification on, they get a verification email first.
+4. **Open sign-up** (`SELF_SIGNUP=true`). "Create account" and Google may create accounts. New accounts
+   are always `analyst`; a role sent by the client is ignored. Five sign-ups per IP address per hour.
+5. **Forgot password.** `POST /api/auth/request-password-reset` emails a single-use link; the answer is
+   identical for unknown addresses. Without mail, an admin issues a password link instead.
 
-1. **First administrator.** On the server shell:
-   `cd auth-service && node scripts/invite-admin.js --name "Full Name"` prints a one-time link.
-2. **Invite.** An admin opens *Admin console → Users → Invite*, picks a name and role (analyst, manager,
-   admin) and copies the link. They send it to the person by any channel (chat, in person).
-3. **Accept.** The person opens `/invite#<token>`, types **their own email** and chooses a password
-   (10–128 characters). The account is created with the invited role and they are signed in.
-4. **Forgot password.** The person asks an admin; the admin clicks *Password link* on the user. The
-   person opens `/reset-password#<token>` and sets a new password. All their sessions and API keys are
-   revoked.
-
-Link security:
+Link security (invites and admin-issued password links):
 
 | Property | Invite | Password link |
 |---|---|---|
 | Token | 32 random bytes, base64url | same |
 | Stored | SHA-256 only | SHA-256 only |
 | Lifetime | 72 h (`INVITE_HOURS`) | 24 h (`RESET_LINK_HOURS`) |
-| Use | once (atomic `findOneAndUpdate`); released again if account creation fails | once; older links for the same person are invalidated |
-| In URL | fragment (`#token`), so never sent to servers, proxies or logs; the page removes it from the address bar | same |
+| Use | once (atomic claim); released again if account creation fails | once; older links for the same person are invalidated |
+| In URL | fragment (`#token`), never sent to servers or logs | same |
 | Revocable | yes, *Invites → Revoke* | expires |
 
-## Sign-in
+## Sign-in protections
 
-* Email + password: `POST /api/auth/sign-in/email` (Better Auth). Wrapped with a per-account lockout:
-  10 failures → locked 15 minutes (`qc_login_failures`), plus Better Auth's own rate limit
-  (5 attempts / 60 s per IP on sign-in and change-password, stored in MongoDB so it survives restarts
-  and works with several instances).
-* Optional single sign-on: Google and Microsoft Entra ID buttons appear only when their client id and
-  secret are configured. SSO **only signs in people who already have an account** (invite accepted),
-  matched by verified email. Microsoft is trusted for account linking only when restricted to a real
-  tenant id (`MICROSOFT_TENANT_ID`), not `common`/`organizations`.
-* Sessions: 8 hours absolute (`SESSION_HOURS`), no sliding refresh, no cookie cache (every check hits the
-  session store, so revocation is immediate at the auth service).
-* Sign-out deletes the session server-side and clears local UI preferences (`qc-*` keys).
+* Per-account lockout on top of Better Auth: 10 wrong passwords → locked 15 minutes (`qc_login_failures`).
+  A sign-in refused only because the email is unverified does not count as a wrong password.
+* Better Auth rate limits, stored in MongoDB: sign-in 5/min, sign-up 5/hour, reset request 5/hour,
+  verification email 5/hour, change password 5/min.
+* Google signs in existing accounts only, unless `SELF_SIGNUP=true`. Its identity is linked to a password
+  account only when the email is the same and already verified here.
+* A password reset ends every session and revokes the person's API keys.
+* Every sign-in, failure, lockout, reset request, verification and admin action is recorded
+  (`qc_auth_events`, kept 90 days) and shown in *Admin console → Audit log*.
 
-## Disabled Better Auth features (on purpose)
+## Endpoints closed on purpose
 
-| Feature | Why |
+| Endpoint | Why |
 |---|---|
-| `/sign-up/*` | invite-only |
-| `/admin/*` HTTP endpoints | admin actions go through the backend (`/api/admin/*`), which audits them and keeps API keys in step |
-| `/request-password-reset`, `/reset-password` | need an email provider; replaced by admin-issued password links |
-| `/delete-user`, `/change-email` | account identity is controlled by admins |
+| `/api/auth/admin/*` | admin actions go through the backend (`/api/admin/*`), which checks permissions and audits them |
+| `/api/auth/sign-up/*` when `SELF_SIGNUP=false` | invite-only |
+| `/api/auth/request-password-reset`, `/reset-password` when mail cannot be sent | nobody waits for a link that cannot arrive |
+| `/api/auth/delete-user`, `/change-email` | the email is the key application data is stored under |
 | impersonation | not granted to any role |
 
 ## Data stores
 
 | Database | Collections | Owner |
 |---|---|---|
-| `MONGODB_AUTH_DB` (e.g. `intentbot_prod_auth`) | `user`, `session`, `account`, `verification`, `rateLimit` (Better Auth); `qc_invitations`, `qc_password_links`, `qc_login_failures`, `qc_auth_events` (90-day TTL) | auth-service |
-| `MONGODB_DB` (e.g. `intentbot_prod_app`) | `app_users` mirror, everything else | backend |
+| `MONGODB_AUTH_DB` | `user`, `session`, `account`, `verification`, `rateLimit`, `passkey` (Better Auth); `qc_invitations`, `qc_password_links`, `qc_login_failures`, `qc_auth_events` | auth-service |
+| `MONGODB_DB` | `app_users` mirror and all application data | backend |
 
 The auth service refuses to start if both names are the same.
 
 ## Configuration
 
-`auth-service/.env.example` lists every variable. Required: `BETTER_AUTH_SECRET` (32+ chars),
-`AUTH_INTERNAL_SECRET` (32+ chars, same value on the backend), `MONGODB_URI`, `MONGODB_AUTH_DB`,
-`FRONTEND_URL`. Backend: `AUTH_PROVIDER=better_auth`, `AUTH_SERVICE_URL`, `AUTH_INTERNAL_SECRET`.
-Frontend build: `AUTH_URL` (adds the `/api/auth/*` rewrite).
+`auth-service/.env.example` lists every variable. Required: `BETTER_AUTH_SECRET` and
+`AUTH_INTERNAL_SECRET` (32+ characters each, `openssl rand -base64 32`; the second has the same value on
+the backend), `MONGODB_URI`, `MONGODB_AUTH_DB`, `FRONTEND_URL`. Backend: `AUTH_SERVICE_URL`,
+`AUTH_INTERNAL_SECRET`. Frontend build: `AUTH_URL`.
 
-The built-in `local` provider remains for development and the automated tests. With
-`APP_ENV=production` the backend refuses to start unless `AUTH_PROVIDER=better_auth`.
-
-## Added: open sign-up, MFA and passkeys
-
-* **Open sign-up (`SELF_SIGNUP=true`)**: "Create account" on the sign-in page and SSO may create
-  accounts. New accounts are always standard users (`analyst`; a role sent with sign-up is ignored),
-  rate-limited to 5 sign-ups per IP per hour, and start with an empty, private workspace. Default
-  `false` = invite-only as above. Without an email provider, an email typed at sign-up is not
-  verified; SSO emails are verified by the provider.
-* **Two-step verification (TOTP, Better Auth `twoFactor` plugin)**: turned on per person in
-  *Settings → Security* (password confirmation, QR code, first code confirms). Sign-in with a password
-  then returns `twoFactorRedirect` and no session until a valid 6-digit code or one of 10 encrypted,
-  single-use backup codes is given (10-minute challenge, attempt-limited, 5/min per IP). The session is
-  replaced when MFA settings change.
-* **Passkeys (WebAuthn, `@better-auth/passkey`)**: registered in *Settings → Security*, bound to the
-  frontend's host name (`rpID`) and origin, user verification required. Passkey sign-in skips the
-  password and TOTP (a passkey is already two factors). SSO sign-in relies on the provider's MFA.
-* **Admin "Reset MFA"** (`POST /api/admin/users/{email}/reset-mfa` → `/internal/users/reset-mfa`):
-  removes authenticator, backup codes and passkeys, signs the person out everywhere, audited.
-
-Setup and day-to-day use: SIGN_IN_SETUP_AND_USAGE.md.
+Setup and day-to-day use: SIGN_IN_SETUP_AND_USAGE.md. Roles: USER_ROLES_AND_PERMISSIONS.md.

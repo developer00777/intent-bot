@@ -39,6 +39,7 @@ import { BatchUpload } from "@/components/batch-upload";
 import { LoadState, ToolPage, useApi, useAsk } from "@/components/tools/shared";
 import { authFetch, errorMessage } from "@/lib/api";
 import { useExplorerLink, type ExplorerFilter } from "@/lib/explorer-link";
+import { useCan } from "@/lib/session";
 import { useLocalStorage } from "@/lib/use-browser";
 
 /**
@@ -712,6 +713,7 @@ export function DataExplorerPage({ username }: { username: string }) {
     datasetsApi.reload();
   };
 
+  const canExport = useCan()("exports:create");
   const exportHref = (format: "csv" | "xlsx") => {
     const p = new URLSearchParams(params);
     p.delete("page");
@@ -838,8 +840,8 @@ export function DataExplorerPage({ username }: { username: string }) {
                     </button>
                     {panel === "columns" && <ColumnPicker columns={columns} hidden={hidden} onChange={setHidden} />}
                   </div>
-                  <a className="qc-ghost-button" href={exportHref("csv")} download><Download size={13} /> CSV</a>
-                  <a className="qc-ghost-button" href={exportHref("xlsx")} download><Download size={13} /> Excel</a>
+                  {canExport && <a className="qc-ghost-button" href={exportHref("csv")} download><Download size={13} /> CSV</a>}
+                  {canExport && <a className="qc-ghost-button" href={exportHref("xlsx")} download><Download size={13} /> Excel</a>}
                 </div>
 
                 {(filters.length > 0 || linkNote) && (

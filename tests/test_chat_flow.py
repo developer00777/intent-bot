@@ -257,7 +257,8 @@ def test_conversation_is_saved_per_user(logged_in, mocks, app_client):
     assert any(t["id"] == thread_id for t in listed)
 
     # Another user cannot read it.
-    from backend.auth import create_user, users
+    from backend.auth import users
+    from tests.authkit import create_user
 
     users.delete_many({"username": "intruder"})
     create_user("intruder", "intruder-pass-1")

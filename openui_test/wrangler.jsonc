@@ -25,9 +25,11 @@
     "crons": ["*/10 * * * *"]
   },
   "vars": {
-    "SESSION_COOKIE_NAME": "qc_session",
     // Backend pinged by the keep-warm cron (not a secret).
-    "BACKEND_URL": "https://queryable-chatbot-api.onrender.com"
+    "BACKEND_URL": "https://intentbot-api.onrender.com",
+    "AUTH_URL": "https://intentbot-auth.onrender.com",
+    // Where the /ingest analytics relay forwards events (PostHog US cloud; not a secret).
+    "POSTHOG_HOST": "https://us.i.posthog.com"
   },
   "observability": {
     "enabled": true

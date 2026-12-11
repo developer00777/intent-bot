@@ -8,19 +8,18 @@ from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, StreamingResponse
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from pymongo.errors import PyMongoError
 
-from backend import a2a, account, admin, agent_api, agent_playground, agents, artifacts, auth, data_catalog, explorer, feedback, opportunities, projects, threads
-from backend.admin import require_admin
+from backend import a2a, account, admin, admin_analytics, agent_api, agent_playground, agents, artifacts, auth, data_catalog, explorer, feedback, opportunities, projects, threads
+from backend import audit, permissions
 from backend.auth import require_user
 from backend.chat_service import ChatRun, model_options, with_heartbeat
 from backend.config import production_problems, settings
 from backend.db import ping, project_scope
 from backend.guardrails import GuardrailViolation, check_question
 from backend import dashboard, insights, project_lab
-from backend import auto_insights, monitors, saved_questions, web_research
+from backend import auto_insights, monitors, suggestions, web_research
 from backend.langchain_agent import run_langchain_agent
 from backend.jev_router import route_question
 from backend.observability import logger, metrics_snapshot
@@ -48,21 +47,13 @@ app = FastAPI(title="Queryable Chatbot API", lifespan=lifespan,
               docs_url="/docs" if _docs else None, redoc_url="/redoc" if _docs else None,
               openapi_url="/openapi.json" if _docs else None)
 
-# Legacy static UI files are kept on disk for reference, but the single user
-# interface is the OpenUI frontend in openui_test/ (see "/" below).
-app.mount(
-    "/static",
-    StaticFiles(directory="backend/static"),
-    name="static"
-)
-
-app.include_router(auth.router)
 app.include_router(auth.session_router)
 app.include_router(threads.router)
 app.include_router(account.router)
 app.include_router(feedback.router)
 app.include_router(artifacts.router)
 app.include_router(admin.router)
+app.include_router(admin_analytics.router)
 app.include_router(agents.router)
 app.include_router(data_catalog.router)
 app.include_router(explorer.router)
@@ -74,7 +65,7 @@ app.include_router(agent_api.admin_router)
 app.include_router(a2a.router)
 app.include_router(agent_playground.router)
 app.include_router(monitors.router)
-app.include_router(saved_questions.router)
+app.include_router(suggestions.router)
 
 executor = ThreadPoolExecutor(max_workers=4)
 
@@ -86,6 +77,8 @@ executor = ThreadPoolExecutor(max_workers=4)
 def startup():
     try:
         auth.ensure_indexes()
+        audit.ensure_indexes()
+        admin_analytics.ensure_indexes()
         threads.ensure_indexes()
         account.ensure_indexes()
         feedback.ensure_indexes()
@@ -95,7 +88,6 @@ def startup():
         projects.ensure_indexes()
         agent_api.ensure_indexes()
         monitors.ensure_indexes()
-        saved_questions.ensure_indexes()
         # Demo projects for the bundled sample datasets: off unless asked for,
         # so a fresh deployment starts with an empty library.
         created = projects.bootstrap_defaults() if settings.seed_sample_projects else 0
@@ -116,8 +108,8 @@ def startup():
     ]
     if missing:
         logger.warning("Missing configuration: %s", ", ".join(missing))
-    if not settings.cookie_secure and settings.frontend_url.startswith("https://"):
-        logger.warning("COOKIE_SECURE is off but FRONTEND_URL uses HTTPS; set COOKIE_SECURE=true.")
+    if len(settings.auth_internal_secret) < 32:
+        logger.warning("AUTH_INTERNAL_SECRET is missing or short: nobody can sign in until it matches the auth service.")
 
 
 def _allowed_origins():
@@ -150,6 +142,17 @@ async def reject_cross_site_writes(request: Request, call_next):
                 status_code=403,
             )
     return await call_next(request)
+
+
+@app.middleware("http")
+async def audit_request_context(request: Request, call_next):
+    """Give audit events written during this request its address and user agent."""
+
+    token = audit.set_request(audit.new_request_context(request))
+    try:
+        return await call_next(request)
+    finally:
+        audit.reset_request(token)
 
 
 @app.middleware("http")
@@ -229,7 +232,7 @@ def health():
 
 
 @app.get("/api/health/details")
-def health_details(user=Depends(require_admin)):
+def health_details(user=Depends(permissions.require("system:read", session_only=True))):
     """Configuration overview for administrators (not public)."""
 
     return {
@@ -310,7 +313,7 @@ def models(user=Depends(require_user)):
 
 
 @app.get("/api/metrics")
-def metrics(user=Depends(require_admin)):
+def metrics(user=Depends(permissions.require("system:read", session_only=True))):
     return metrics_snapshot()
 
 
@@ -339,21 +342,21 @@ async def _scoped(user, project, function, *args):
 
 
 @app.get("/api/analytics/project-lab")
-async def analytics_project_lab(project: str | None = None, user=Depends(require_user)):
+async def analytics_project_lab(project: str | None = None, user=Depends(permissions.require("analytics:read"))):
     """Animated analytics for any project's company data (VAF samples and uploads)."""
 
     return await _scoped(user, project, project_lab.lab)
 
 
 @app.get("/api/analytics/dataset-lab")
-async def analytics_dataset_lab(collection: str, project: str | None = None, user=Depends(require_user)):
+async def analytics_dataset_lab(collection: str, project: str | None = None, user=Depends(permissions.require("analytics:read"))):
     """Animated deep dive into one dataset (any kind: companies, employees, orders)."""
 
     return await _scoped(user, project, project_lab.dataset_lab, collection)
 
 
 @app.get("/api/insights/auto")
-async def automatic_insights(collection: str, project: str | None = None, user=Depends(require_user)):
+async def automatic_insights(collection: str, project: str | None = None, user=Depends(permissions.require("analytics:read"))):
     """Ranked insights discovered from every record of one dataset the user may read."""
 
     allowed = await asyncio.to_thread(projects.allowed_collections, user, project or None)
@@ -372,7 +375,7 @@ async def research_status(user=Depends(require_user)):
 
 
 @app.post("/api/research")
-async def research(request: Request, user=Depends(require_user)):
+async def research(request: Request, user=Depends(permissions.require("chat:create"))):
     """External web research on its own: cited findings, never internal data."""
 
     check_rate_limit(user)
@@ -395,26 +398,26 @@ async def research(request: Request, user=Depends(require_user)):
 
 
 @app.get("/api/dashboard")
-async def project_dashboard(project: str | None = None, collection: str | None = None, user=Depends(require_user)):
+async def project_dashboard(project: str | None = None, collection: str | None = None, user=Depends(permissions.require("analytics:read"))):
     """Auto-built dashboard (KPIs + charts) for a project or one of its datasets."""
 
     return await _scoped(user, project, dashboard.build, collection)
 
 
 @app.get("/api/geo/datasets")
-async def geo_datasets(project: str | None = None, user=Depends(require_user)):
+async def geo_datasets(project: str | None = None, user=Depends(permissions.require("analytics:read"))):
     return {"datasets": await _scoped(user, project, insights.geo_datasets)}
 
 
 @app.get("/api/geo/explore")
 async def geo_explore(collection: str, place_field: str, value_field: str | None = None,
-                      op: str = "count", project: str | None = None, user=Depends(require_user)):
+                      op: str = "count", project: str | None = None, user=Depends(permissions.require("analytics:read"))):
     payload = await _scoped(user, project, insights.geo_explore, collection, place_field, value_field, op)
     return payload or {"places": [], "insights": [], "continents": []}
 
 
 @app.post("/api/chat")
-async def chat(request: Request, user=Depends(require_user)):
+async def chat(request: Request, user=Depends(permissions.require("chat:create"))):
     """OpenUI chat endpoint (AG-UI RunAgentInput in, AG-UI SSE out)."""
 
     try:
@@ -459,7 +462,7 @@ class QuestionRequest(BaseModel):
 
 @app.post("/ask")
 @app.post("/api/ask")  # same endpoint, reachable through the frontend's /api proxy
-async def ask_question(request: QuestionRequest, user=Depends(require_user)):
+async def ask_question(request: QuestionRequest, user=Depends(permissions.require("chat:create"))):
     """Plain-text answer endpoint kept for scripts and the evaluation runner."""
 
     start_time = time.perf_counter()

@@ -4,6 +4,8 @@ import { useMemo, useState } from "react";
 import {
   ArrowLeft,
   Clock,
+  Columns3,
+  History,
   Save,
   Database,
   FileSpreadsheet,
@@ -12,6 +14,7 @@ import {
   FolderPlus,
   Hash,
   Lock,
+  Maximize2,
   MessageSquarePlus,
   Pencil,
   Search,
@@ -23,8 +26,11 @@ import {
 } from "lucide-react";
 
 import { DatasetUpload, QualityPanel } from "@/components/dataset-upload";
+import { FileViewer } from "@/components/file-viewer";
+import { CompareView, ImportHistory, ImportHistoryTitle } from "@/components/tools/data-file-panel";
 import { LoadState, ToolPage, useApi, useAsk } from "@/components/tools/shared";
 import { authFetch, errorMessage } from "@/lib/api";
+import { useCan } from "@/lib/session";
 import {
   notifyProjectsChanged,
   useProjects,
@@ -201,8 +207,15 @@ function DatasetCard({
   onError: (message: string) => void;
 }) {
   const ask = useAsk();
-  const [open, setOpen] = useState<"" | "fields" | "quality" | "tags">("");
+  const can = useCan();
+  const [open, setOpen] = useState<"" | "fields" | "quality" | "tags" | "compare" | "history">("");
+  const uploaded = dataset.source === "upload";
+  const manages = isAdmin || Boolean(collection?.can_manage);
+  // Mirrors the server: the original file is for its managers and for roles that may export data.
+  const canDownload = manages || can("exports:create");
+  const seesImports = uploaded && manages && can("datasets:create");
   const [tags, setTags] = useState<string[]>(dataset.tags ?? []);
+  const [viewing, setViewing] = useState(false);
   const run = async (action: () => Promise<unknown>) => {
     try {
       await action();
@@ -252,6 +265,8 @@ function DatasetCard({
         </div>
       )}
       {open === "quality" && dataset.quality && <QualityPanel quality={dataset.quality} />}
+      {open === "compare" && <CompareView name={dataset.name} canDownload={canDownload} />}
+      {open === "history" && <ImportHistory dataset={dataset.name} onRetried={onChanged} />}
       {open === "fields" && collection && (
         <ul className="qc-catalog__fields">
           {collection.fields.map((field) => (
@@ -280,6 +295,23 @@ function DatasetCard({
             {collection.fields.length} fields
           </button>
         )}
+        {uploaded && (
+          <button type="button" className="qc-ghost-button" onClick={() => setViewing(true)}>
+            <Maximize2 size={13} /> Open file
+          </button>
+        )}
+        {uploaded && (
+          <button type="button" className="qc-ghost-button" aria-expanded={open === "compare"}
+                  onClick={() => setOpen(open === "compare" ? "" : "compare")}>
+            <Columns3 size={13} /> Original vs standardized
+          </button>
+        )}
+        {seesImports && (
+          <button type="button" className="qc-ghost-button" aria-expanded={open === "history"}
+                  onClick={() => setOpen(open === "history" ? "" : "history")}>
+            <History size={13} /> Imports
+          </button>
+        )}
         <button type="button" className="qc-ghost-button" onClick={() => {
           ask(`Give me an overview of the ${dataset.name} collection with key statistics`);
         }}>
@@ -290,7 +322,7 @@ function DatasetCard({
             <Save size={13} /> Keep
           </button>
         )}
-        {dataset.source === "upload" && (isAdmin || collection?.can_manage) && (
+        {uploaded && manages && (
           <button type="button" className="qc-ghost-button qc-ghost-button--danger" onClick={() => {
             if (window.confirm(`Delete the dataset "${dataset.label ?? dataset.name}" and its rows? This cannot be undone.`)) {
               void run(() => send(`/api/catalog/${encodeURIComponent(dataset.name)}`, "DELETE"));
@@ -300,6 +332,7 @@ function DatasetCard({
           </button>
         )}
       </footer>
+      {viewing && <FileViewer name={dataset.name} label={dataset.label ?? dataset.name} onClose={() => setViewing(false)} />}
     </article>
   );
 }
@@ -331,6 +364,8 @@ function FolderCard({ name, detail, enabled, tags, members, onOpen }: {
 
 export function CatalogPage({ isAdmin = false }: { isAdmin?: boolean }) {
   const { data, error, loading, reload } = useProjects();
+  // Viewers read and query data; they do not upload it.
+  const canUpload = useCan()("datasets:create");
   const catalog = useApi<{ collections: Collection[] }>("/api/catalog");
   // null = the folder grid; a project id or UNASSIGNED = that folder, opened.
   const [open, setOpen] = useState<string | null>(null);
@@ -465,11 +500,21 @@ export function CatalogPage({ isAdmin = false }: { isAdmin?: boolean }) {
         </section>
       )}
 
+      {data && open === null && !searching && canUpload && (
+        <details className="qc-tile">
+          <summary className="qc-tile__title"><ImportHistoryTitle /></summary>
+          <p className="qc-muted">Every upload is processed in steps: validating, reading, extracting the table, standardizing and saving. A failed import shows the step it stopped at and can be retried from the stored original.</p>
+          <ImportHistory onRetried={refresh} />
+        </details>
+      )}
+
       {data && open === null && !searching && !projects.length && !unassigned.length && (
         <section className="qc-tile" aria-label="No datasets yet">
           <h3 className="qc-tile__title"><FileSpreadsheet size={15} /> No datasets yet</h3>
-          <p className="qc-muted">Upload a CSV or Excel file to get started. Once it is imported you can ask questions about it, build dashboards and group it into projects.</p>
-          {mode === "upload" ? (
+          <p className="qc-muted">{canUpload
+            ? "Upload a CSV or Excel file to get started. Once it is imported you can ask questions about it, build dashboards and group it into projects."
+            : "Nothing has been shared with you yet. Your role can read and query datasets; ask an administrator to share one or to let you upload."}</p>
+          {!canUpload ? null : mode === "upload" ? (
             <DatasetUpload projects={projects} onDone={() => { setMode(""); refresh(); }} onCancel={() => setMode("")} />
           ) : (
             <div>
@@ -487,7 +532,7 @@ export function CatalogPage({ isAdmin = false }: { isAdmin?: boolean }) {
               <h2><FolderOpen size={18} /> {isAdmin ? "Not in a project" : "My datasets"}</h2>
               <p>Private uploads are visible only to the person who uploaded them; shared ones to everyone.</p>
             </div>
-            <button type="button" className="qc-ghost-button" onClick={() => setMode(mode === "upload" ? "" : "upload")}><FileSpreadsheet size={13} /> Add dataset</button>
+            {canUpload && <button type="button" className="qc-ghost-button" onClick={() => setMode(mode === "upload" ? "" : "upload")}><FileSpreadsheet size={13} /> Add dataset</button>}
           </div>
           {mode === "upload" && (
             <section className="qc-tile"><DatasetUpload projects={projects} onDone={refresh} onCancel={() => setMode("")} /></section>

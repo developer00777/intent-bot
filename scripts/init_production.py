@@ -12,6 +12,7 @@ What it does:
 
 Accounts are created afterwards with the auth service:
     cd auth-service && node scripts/invite-admin.js --name "Full Name"
+(the first invite is for the Super Admin; see also scripts/bootstrap-super-admin.js there)
 """
 
 import argparse
@@ -36,15 +37,15 @@ def main(argv=None):
         return 2
 
     # Imported after the checks: backend modules connect on import.
-    from backend import (account, agent_api, artifacts, auth, data_catalog, explorer, feedback, monitors,
-                         projects, saved_questions, threads)
+    from backend import (account, admin_analytics, agent_api, artifacts, audit, auth, data_catalog, explorer,
+                         feedback, monitors, projects, threads)
     from backend.config import INTERNAL_COLLECTIONS
     from backend.db import db, ping
 
     ping()
     if not args.check:
-        for module in (auth, threads, account, feedback, artifacts, data_catalog, explorer, projects,
-                       agent_api, monitors, saved_questions):
+        for module in (auth, audit, admin_analytics, threads, account, feedback, artifacts, data_catalog,
+                       explorer, projects, agent_api, monitors):
             module.ensure_indexes()
 
     names = sorted(db.list_collection_names())

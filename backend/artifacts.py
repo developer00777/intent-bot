@@ -27,6 +27,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
+from backend import permissions
 from backend.auth import require_user
 from backend.db import db
 from backend.observability import logger
@@ -210,7 +211,7 @@ def list_artifacts(
 
 
 @router.get("/{artifact_id}")
-def get_artifact(artifact_id: str, user=Depends(require_user)):
+def get_artifact(artifact_id: str, user=Depends(permissions.require("artifacts:read"))):
     doc = artifacts.find_one({"_id": artifact_id, "username": user["username"]})
     if not doc:
         raise _not_found()
@@ -218,7 +219,7 @@ def get_artifact(artifact_id: str, user=Depends(require_user)):
 
 
 @router.patch("/{artifact_id}")
-def update_artifact(artifact_id: str, payload: ArtifactPatch, user=Depends(require_user)):
+def update_artifact(artifact_id: str, payload: ArtifactPatch, user=Depends(permissions.require("artifacts:update"))):
     doc = artifacts.find_one({"_id": artifact_id, "username": user["username"]}, {"content": 0})
     if not doc:
         raise _not_found()
@@ -235,7 +236,7 @@ def update_artifact(artifact_id: str, payload: ArtifactPatch, user=Depends(requi
 
 
 @router.delete("/{artifact_id}")
-def delete_artifact(artifact_id: str, user=Depends(require_user)):
+def delete_artifact(artifact_id: str, user=Depends(permissions.require("artifacts:delete"))):
     result = artifacts.delete_one({"_id": artifact_id, "username": user["username"]})
     if not result.deleted_count:
         raise _not_found()

@@ -1,28 +1,32 @@
-// Better Auth instance: email + password, admin plugin with three roles,
-// public sign-up switched off (accounts come from admin invite links).
+// Better Auth instance: email + password (with email verification and emailed
+// password reset), Google / Microsoft sign-in, optional passkeys, and the
+// admin plugin with five roles. Public sign-up is off unless
+// SELF_SIGNUP is set (accounts then come from admin invite links).
 
 import { mongodbAdapter } from "@better-auth/mongo-adapter";
 import { betterAuth } from "better-auth";
-import { createAuthMiddleware } from "better-auth/api";
 import { passkey } from "@better-auth/passkey";
-import { admin, emailOTP, twoFactor } from "better-auth/plugins";
+import { admin } from "better-auth/plugins";
 import { createAccessControl } from "better-auth/plugins/access";
 import { defaultStatements } from "better-auth/plugins/admin/access";
 
-import { COOKIE_PREFIX, MAX_PASSWORD, MIN_PASSWORD } from "./config.js";
+import { ADMIN_ROLES, COOKIE_PREFIX, DEFAULT_ROLE, MAX_PASSWORD, MIN_PASSWORD } from "./config.js";
 import { createMailer } from "./mailer.js";
 
 // Permissions checked by Better Auth itself on its /admin/* endpoints.
 // The FastAPI backend repeats the role check for its own routes.
 export const ac = createAccessControl(defaultStatements);
+// No impersonation for any role: every action is done under the person's own identity.
+const MANAGE_PEOPLE = {
+  user: ["create", "list", "set-role", "ban", "set-password", "get", "update"],
+  session: ["list", "revoke", "delete"],
+};
 export const roles = {
-  admin: ac.newRole({
-    // No impersonation: every action is done under the admin's own identity.
-    user: ["create", "list", "set-role", "ban", "delete", "set-password", "get", "update"],
-    session: ["list", "revoke", "delete"],
-  }),
-  manager: ac.newRole({ user: ["list", "get"], session: ["list"] }),
-  analyst: ac.newRole({ user: [], session: [] }),
+  user: ac.newRole({ user: [], session: [] }),
+  admin: ac.newRole(MANAGE_PEOPLE),
+  // Which accounts an admin may touch (users only) is enforced in server.js on
+  // top of these statements; only a manager may delete an account.
+  manager: ac.newRole({ ...MANAGE_PEOPLE, user: [...MANAGE_PEOPLE.user, "delete"] }),
 };
 
 /** Names of the single sign-on providers that are configured. */
@@ -53,8 +57,15 @@ function trustedProviders(config) {
   return tenant && !["common", "organizations", "consumers"].includes(tenant) ? ["microsoft"] : [];
 }
 
+// Send an email without making the request wait for it; a failure is logged.
+function sendInBackground(sending) {
+  Promise.resolve(sending).catch((error) => {
+    console.error(`[email] sending failed: ${error?.message ?? error}`);
+  });
+}
+
 export function createAuth(config, db, client) {
-  const sendMail = createMailer(config);
+  const mailer = createMailer(config);
   return betterAuth({
     appName: "Intent Bot",
     baseURL: config.frontendUrl,
@@ -65,15 +76,47 @@ export function createAuth(config, db, client) {
     emailAndPassword: {
       enabled: true,
       // Invite-only unless SELF_SIGNUP is on. New accounts always get the
-      // "analyst" role (the admin plugin does not accept a role from sign-up).
+      // "user" role (the admin plugin does not accept a role from sign-up).
       disableSignUp: !config.selfSignup,
-      // With emailed sign-in codes a new account is not signed in by sign-up:
-      // the person signs in and proves the email address with the code.
-      autoSignIn: !config.emailCode,
       minPasswordLength: MIN_PASSWORD,
       maxPasswordLength: MAX_PASSWORD,
+      // A new password ends every existing session of the account.
       revokeSessionsOnPasswordReset: true,
+      // A password sign-in is refused (403) until the address is verified;
+      // Better Auth then sends a fresh verification link (sendOnSignIn below).
+      requireEmailVerification: Boolean(config.emailVerification),
+      // "Forgot password": a single-use link by email. The endpoint answers the
+      // same whether or not the address has an account (no account enumeration).
+      ...(config.emailLinks
+        ? {
+          resetPasswordTokenExpiresIn: config.passwordResetMinutes * 60,
+          // Not awaited, as the Better Auth docs advise: the answer then takes the
+          // same time whether or not the address has an account (no timing leak).
+          sendResetPassword: async ({ user, url }) => {
+            sendInBackground(mailer.link({ kind: "reset", to: user.email, name: user.name, url, minutes: config.passwordResetMinutes }));
+          },
+          onPasswordReset: async ({ user }) => {
+            await config.onPasswordReset?.(user);
+          },
+        }
+        : {}),
     },
+    ...(config.emailLinks
+      ? {
+        emailVerification: {
+          sendOnSignUp: Boolean(config.emailVerification),
+          sendOnSignIn: Boolean(config.emailVerification),
+          autoSignInAfterVerification: true,
+          expiresIn: config.verificationMinutes * 60,
+          sendVerificationEmail: async ({ user, url }) => {
+            sendInBackground(mailer.link({ kind: "verify", to: user.email, name: user.name, url, minutes: config.verificationMinutes }));
+          },
+          afterEmailVerification: async (user) => {
+            await config.onEmailVerified?.(user);
+          },
+        },
+      }
+      : {}),
     socialProviders: socialProviders(config),
     account: {
       accountLinking: {
@@ -81,26 +124,13 @@ export function createAuth(config, db, client) {
         trustedProviders: trustedProviders(config),
         // The provider's email must be the account's email.
         allowDifferentEmails: false,
+        // A provider identity is only attached to an existing password account
+        // whose address was verified here first. Otherwise someone could
+        // register a victim's address with their own password and wait for the
+        // victim's Google sign-in to be linked into that account.
+        requireLocalEmailVerified: true,
       },
     },
-    // Emailed sign-in codes: every account has the second step switched on
-    // from the start (existing accounts are switched on at service start).
-    ...(config.emailCode
-      ? {
-        databaseHooks: { user: { create: { before: async (user) => ({ data: { ...user, twoFactorEnabled: true } }) } } },
-        // A correct emailed second-step code proves the person owns the inbox:
-        // mark the address verified. Otherwise their first passwordless sign-in
-        // would treat the account as unproven and wipe its password and sessions.
-        hooks: {
-          after: createAuthMiddleware(async (ctx) => {
-            const user = ctx.context.newSession?.user;
-            if (ctx.path === "/two-factor/verify-otp" && user && !user.emailVerified) {
-              await ctx.context.internalAdapter.updateUser(user.id, { emailVerified: true });
-            }
-          }),
-        },
-      }
-      : {}),
     user: {
       // Email is the stable identity the backend keys data by.
       changeEmail: { enabled: false },
@@ -123,16 +153,11 @@ export function createAuth(config, db, client) {
         "/sign-in/email": { window: 60, max: 5 },
         "/sign-up/email": { window: 3600, max: 5 },
         "/change-password": { window: 60, max: 5 },
-        // Second-step codes: few tries per IP (each sign-in challenge is also
-        // limited to a handful of attempts by the two-factor plugin itself).
-        "/two-factor/verify-totp": { window: 60, max: 5 },
-        "/two-factor/verify-backup-code": { window: 60, max: 5 },
-        "/two-factor/verify-otp": { window: 60, max: 10 },
-        "/two-factor/send-otp": { window: 60, max: 10 },
-        "/email-otp/send-verification-otp": { window: 60, max: 10 },
-        "/sign-in/email-otp": { window: 60, max: 10 },
-        "/two-factor/enable": { window: 60, max: 5 },
-        "/two-factor/disable": { window: 60, max: 5 },
+        // Emailed links: few per address per hour, so the endpoint cannot be
+        // used to flood someone's inbox or to guess reset tokens.
+        "/request-password-reset": { window: 3600, max: 5 },
+        "/reset-password": { window: 60, max: 5 },
+        "/send-verification-email": { window: 3600, max: 5 },
         "/passkey/verify-authentication": { window: 60, max: 10 },
       },
     },
@@ -146,44 +171,10 @@ export function createAuth(config, db, client) {
       admin({
         ac,
         roles,
-        defaultRole: "analyst",
-        adminRoles: ["admin"],
-        bannedUserMessage: "This account is disabled. Contact your administrator.",
+        defaultRole: DEFAULT_ROLE,
+        adminRoles: ADMIN_ROLES,
+        bannedUserMessage: "This account is suspended. Contact your administrator.",
       }),
-      // Multi-factor authentication: an authenticator-app code (TOTP) after the
-      // password, with one-time backup codes. Only email + password sign-in asks
-      // for it; passkeys are already two factors (device + biometric/PIN) and
-      // single sign-on relies on the company's own MFA.
-      twoFactor({
-        issuer: "Intent Bot",
-        backupCodeOptions: { amount: 10, length: 10, storeBackupCodes: "encrypted" },
-        twoFactorCookieMaxAge: 600,
-        ...(config.emailCode
-          ? {
-            otpOptions: {
-              period: config.emailCodeMinutes,
-              digits: 6,
-              storeOTP: "hashed",
-              allowedAttempts: 5,
-              sendOTP: ({ user, otp }) => sendMail({ to: user.email, code: otp, minutes: config.emailCodeMinutes }),
-            },
-          }
-          : {}),
-      }),
-      // Passwordless sign-in like other AI assistants: enter your email, get a
-      // 6-digit code by email, type it, done. New addresses get an account only
-      // when SELF_SIGNUP is on. Signing in this way also revokes any password set
-      // by someone who registered the address without proving they own it.
-      ...(config.emailCode
-        ? [emailOTP({
-          otpLength: 6,
-          expiresIn: config.emailCodeMinutes * 60,
-          allowedAttempts: 5,
-          storeOTP: "hashed",
-          disableSignUp: !config.selfSignup,
-          sendVerificationOTP: ({ email, otp }) => sendMail({ to: email, code: otp, minutes: config.emailCodeMinutes }),
-        })]
-        : []),
       // Passkeys (WebAuthn): fingerprint, face or device PIN instead of a password.
       // Bound to the frontend's host name, so they only work on this site.
       // Only with PASSKEYS=true.

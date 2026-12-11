@@ -1,17 +1,16 @@
 import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 
-// Built-in login cookie, and the Better Auth session cookie (the __Secure-
-// prefixed name is used over HTTPS).
+// The Better Auth session cookie (the __Secure- prefixed name is used over HTTPS).
 const SESSION_COOKIES = [
-  process.env.SESSION_COOKIE_NAME ?? "qc_session",
   "intentbot.session_token",
   "__Secure-intentbot.session_token",
 ];
 
-// Pages a signed-out visitor may open: sign-in, and the one-time links an
-// administrator shares (accept an invite, choose a new password).
-const PUBLIC_PAGES = ["/login", "/signup", "/invite", "/reset-password"];
+// Pages a signed-out visitor may open: sign-in and sign-up, the emailed links
+// (confirm your address, choose a new password, accept an invite) and the
+// page that explains a failed sign-in.
+const PUBLIC_PAGES = ["/login", "/signup", "/invite", "/reset-password", "/forgot-password", "/verify-email", "/auth-error"];
 
 /**
  * Optimistic check only: send visitors without a session cookie to /login.
@@ -29,6 +28,7 @@ export function proxy(request: NextRequest) {
 
 export const config = {
   // Pages only: API calls (and the A2A endpoint/agent card) are proxied to
-  // the backend or the auth service, which answer 401 themselves.
-  matcher: ["/((?!api/|_next/|\.well-known/|a2a$|favicon|icon|logos/|.*\.svg$).*)"],
+  // the backend or the auth service, which answer 401 themselves. /ingest/ is
+  // the analytics relay, used by the sign-in page too.
+  matcher: ["/((?!api/|ingest/|_next/|\.well-known/|a2a$|favicon|icon|logos/|.*\.svg$).*)"],
 };

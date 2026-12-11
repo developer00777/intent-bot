@@ -1,9 +1,10 @@
 """Empty the application data of ONE database, keeping every account.
 
 Removes: conversations, artifacts, ratings, saved questions, KPI monitors,
-usage counters, agent query log, projects, catalog metadata, dataset edits and
-versions, and every dataset that was uploaded through the app.
-Keeps:   users, sessions, API keys, security log, audit log, and any collection
+usage counters, agent query log, query events, import jobs, stored original
+files, projects, catalog metadata, dataset edits and versions, and every
+dataset that was uploaded through the app.
+Keeps:   users, API keys, audit log, and any collection
 that was not uploaded through the app (it is listed, not touched).
 
 Dry run by default. To actually delete, name the database twice:
@@ -21,8 +22,9 @@ import sys
 APP_DATA = (
     "chat_threads", "app_artifacts", "app_feedback", "app_saved_questions", "app_monitors", "app_usage",
     "agent_query_log", "app_projects", "app_catalog_meta", "app_dataset_edits", "app_dataset_versions",
+    "app_query_events", "app_import_jobs", "app_dataset_files.files", "app_dataset_files.chunks",
 )
-KEEP = ("app_users", "app_sessions", "app_api_keys", "security_log", "audit_log")
+KEEP = ("app_users", "app_api_keys", "audit_log")
 REFUSED = {"queryable_chatbot", "admin", "local", "config"}
 
 

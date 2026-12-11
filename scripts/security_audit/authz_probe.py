@@ -19,7 +19,8 @@ os.environ.update({
     "JEV_ENABLED": "false",
     "GRAPHITI_ENABLED": "false",
     "QUERYABLE_LOG_DIR": LOG_DIR,
-    "LOGIN_MAX_ATTEMPTS": "5",
+    "AUTH_SESSION_CACHE_SECONDS": "0",
+    "AUTH_INTERNAL_SECRET": "audit-internal-secret-0123456789abcdefghij",
 })
 sys.path.insert(0, ROOT)
 
@@ -32,7 +33,16 @@ assert client[DB].name == DB
 client.drop_database(DB)
 
 import backend.main as main  # noqa: E402
-from backend import auth, projects  # noqa: E402
+from backend import auth, better_auth, projects  # noqa: E402
+from tests import authkit  # noqa: E402
+
+# Sign-in belongs to the Better Auth service (auth-service/, tested there and by
+# scripts/e2e_better_auth.py). This probe checks the backend's authorization, so
+# the auth service is answered in-process by the same stand-in the tests use.
+authkit.install(main.app)
+_service = authkit.FakeAuthService()
+better_auth.call = _service.call
+better_auth.forward_auth_api = _service.forward
 
 results = []
 
@@ -53,8 +63,8 @@ def login(c, u, p):
 
 
 with TestClient(main.app) as admin_c, TestClient(main.app) as analyst_c, TestClient(main.app) as anon:
-    auth.create_user("audit_admin", "Adm1n-audit-pass", "Audit Admin", role="admin")
-    auth.create_user("audit_analyst", "Analyst-audit-pass", "Audit Analyst", role="analyst")
+    authkit.create_user("audit_admin", "Adm1n-audit-pass", "Audit Admin", role="admin")
+    authkit.create_user("audit_analyst", "Analyst-audit-pass", "Audit Analyst", role="user")
     login(admin_c, "audit_admin", "Adm1n-audit-pass")
     login(analyst_c, "audit_analyst", "Analyst-audit-pass")
 
@@ -72,9 +82,8 @@ with TestClient(main.app) as admin_c, TestClient(main.app) as analyst_c, TestCli
     print("setup: analyst can read audit_secret before attack =", before)
 
     # --- Admin-only account management (expected to be protected)
-    record("AZ-01", "analyst POST /api/admin/users (create user)",
-           analyst_c.post("/api/admin/users", json={"username": "evil1", "password": "x" * 12,
-                                                     "display_name": "e", "role": "admin"}).status_code, {403})
+    record("AZ-01", "analyst POST /api/admin/invites (invite an admin)",
+           analyst_c.post("/api/admin/invites", json={"name": "evil1", "role": "admin"}).status_code, {403})
     record("AZ-02", "analyst PATCH /api/admin/users/audit_analyst role=admin",
            analyst_c.patch("/api/admin/users/audit_analyst", json={"role": "admin"}).status_code, {403})
     record("AZ-03", "anonymous GET /api/admin/users", anon.get("/api/admin/users").status_code, {401, 403})
@@ -117,7 +126,7 @@ with TestClient(main.app) as admin_c, TestClient(main.app) as analyst_c, TestCli
     r = analyst_c.post("/api/catalog/upload", files={"file": ("p.csv", io.BytesIO(b"name\nPOISONED\n"), "text/csv")},
                        data={"name": "audit_secret", "mode": "replace"})
     poisoned = client[DB]["audit_secret"].find_one({"name": "POISONED"}) is not None
-    record("AZ-12", "analyst upload mode=replace over admin's restricted dataset", r.status_code, {403, 404},
+    record("AZ-12", "analyst upload mode=replace over admin's restricted dataset (409 = refused, name not available)", r.status_code, {403, 404, 409},
            {"data_replaced": poisoned})
 
     r = analyst_c.delete("/api/catalog/audit_secret")
@@ -139,31 +148,21 @@ with TestClient(main.app) as admin_c, TestClient(main.app) as analyst_c, TestCli
            200 if set(r.json()) <= {"status", "mongodb"} else 299, {200}, {"keys": sorted(r.json())})
     record("AZ-17", "anonymous POST /api/auth/signup (public signup)",
            anon.post("/api/auth/signup", json={"username": "randomperson", "password": "Random-pass-123",
-                                                "display_name": "R"}).status_code, {403})
+                                                "display_name": "R"}).status_code, {403, 404, 405})
     anon.cookies.clear()
     record("AZ-18", "anonymous GET /api/threads", anon.get("/api/threads/get").status_code, {401, 403, 404, 405})
 
-    # --- Login lockout with spoofed X-Forwarded-For (models Dockerfile --forwarded-allow-ips='*')
-    from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
-    auth._failures.clear() if hasattr(auth, "_failures") else None
-    with TestClient(ProxyHeadersMiddleware(main.app, trusted_hosts="*")) as px:
-        codes = []
-        for i in range(12):
-            codes.append(px.post("/api/auth/login", json={"username": "audit_admin", "password": "wrong-pass-x"},
-                                 headers={"X-Forwarded-For": f"203.0.113.{i + 1}"}).status_code)
-    record("AZ-19", "12 wrong passwords, rotating spoofed X-Forwarded-For -> lockout (429)?",
-           429 if 429 in codes else 401, {429}, {"codes": codes})
-
-    # --- API key survives password reset
+    # Account lockout and password resets are enforced by the auth service
+    # (auth-service/test). Here: an API key stops working once its owner is suspended.
     r = analyst_c.post("/api/account/keys", json={"name": "audit"})
     key = (r.json() or {}).get("key") or (r.json() or {}).get("token")
     if key:
-        admin_c.post("/api/admin/users/audit_analyst/password", json={"new_password": "New-analyst-pass-1"})
+        admin_c.patch("/api/admin/users/audit_analyst", json={"disabled": True})
         anon.cookies.clear()
         r2 = anon.get("/api/threads/get", headers={"Authorization": f"Bearer {key}"})
-        record("AZ-20", "API key still works after admin password reset", r2.status_code, {401, 403})
+        record("AZ-19", "API key refused after the account is suspended", r2.status_code, {401, 403})
     else:
-        print("AZ-20  skipped (no key in response)", r.status_code)
+        print("AZ-19  skipped (no key in response)", r.status_code)
 
 client.drop_database(DB)
 out = os.path.join(LOG_DIR, "authz_results.json")

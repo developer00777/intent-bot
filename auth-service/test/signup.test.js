@@ -65,7 +65,7 @@ test("anyone can create an account and is signed in as a standard user", async (
   const cookie = cookieFrom(response);
   const session = await (await call("/internal/session", { internal: true, cookie })).json();
   assert.equal(session.user.email, "sam@example.test");
-  assert.equal(session.user.role, "analyst");
+  assert.equal(session.user.role, "user");
   assert.ok(await app.onboarding.events.findOne({ action: "signup", email: "sam@example.test" }));
 });
 
@@ -75,7 +75,7 @@ test("sign-up cannot choose a role, reuse an email, use a weak password or come 
   });
   if (role.status === 200) {
     const session = await (await call("/internal/session", { internal: true, cookie: cookieFrom(role) })).json();
-    assert.equal(session.user.role, "analyst");
+    assert.equal(session.user.role, "user");
   } else {
     assert.equal(role.status, 400);
   }

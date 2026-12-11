@@ -7,7 +7,8 @@ from datetime import date, timedelta
 import pytest
 
 from backend import admin, chat_service, data_catalog, opportunities, projects
-from backend.auth import create_user, sessions, users
+from backend.auth import users
+from tests.authkit import create_user, sessions
 from backend.db import db, invalidate_project_cache, project_scope
 from backend.schema_discovery import clear_schema_cache, get_schema
 from backend.validator import validate_query

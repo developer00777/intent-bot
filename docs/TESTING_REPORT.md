@@ -1,63 +1,79 @@
 # Testing report
 
-Date: 2026-12-04 · Branch: `feature/production-readiness` · Machine: Windows 11, Python 3.10 venv,
-Node 22, MongoDB 7 (local standalone).
+Date: 2026-12-08 · Branch: `feature/enterprise-rbac-upgrade` · Machine: Windows 11, Python 3.10 venv,
+Node 22, MongoDB (local standalone).
 
 ## Results
 
 | Suite | Command | Result |
 |---|---|---|
-| Backend (FastAPI) | `.venv/Scripts/python -m pytest -p no:cacheprovider` | **415 passed**, 0 failed |
-| Auth service (Better Auth) | `cd auth-service && npm test` | **40 passed**, 0 failed (incl. emailed codes, passwordless, set/change password, devices) |
+| Backend (FastAPI) | `.venv/Scripts/python -m pytest` | **460 passed**, 0 failed |
+| Auth service (Better Auth) | `cd auth-service && npm test` | **43 passed**, 0 failed |
 | Frontend types | `cd openui_test && npm run typecheck` | **0 errors** |
-| Frontend lint | `npm run lint` | **0 errors**, 10 warnings (pre-existing unused types) |
-| Frontend production build | `next build` (inside the e2e run) | **succeeded** |
-| Live end-to-end | `python -m scripts.e2e_better_auth --admin-email <test email>` | **80 / 80 checks passed** (emailed-code sign-in, passwordless, Excel datacard upload, no overlap between any two people incl. the admin, every feature open to everyone) |
-| Live end-to-end + real chat | same with `--with-llm --skip-build` (earlier run, before MFA was added) | **47 / 47 checks passed** |
-| Dependency audit | `cd auth-service && npm audit` | 0 vulnerabilities |
+| Frontend lint | `npm run lint` | **0 errors, 0 warnings** |
+| Frontend production build | `npm run build` | **succeeded** |
+| Live end-to-end | `python -m scripts.e2e_better_auth --admin-email <test address>` | **79 / 79 checks passed** |
+| Authorization probes | `scripts/security_audit/authz_probe.py` | **27 OK**, 0 vulnerable |
+| LLM / PII probes | `scripts/security_audit/llm_probe.py` | **17 OK**, 0 vulnerable |
+| Dependency audit | `cd auth-service && npm audit --omit=dev` | 0 vulnerabilities |
 
-Live tests marked `live` (real OpenRouter calls) are excluded from the default pytest run. The optional
-`--with-llm` e2e step asks one real question ("total revenue by region") about the freshly uploaded CSV:
-the answer came from that dataset and the figure was correct (North = 2,700).
+Tests marked `live` (real OpenRouter calls) are excluded from the default pytest run.
 
 ## What the live end-to-end run proves
 
-Real auth service + real backend (`APP_ENV=production`, `AUTH_PROVIDER=better_auth`) + production
-frontend build, two throwaway databases dropped afterwards, all requests through the frontend's proxy:
+The real auth service, the real backend (`APP_ENV=production`) and a production frontend build run on
+spare ports with two throwaway databases that are dropped afterwards. Every request goes through the
+frontend's proxy, the way a browser does. Emailed links are read from the auth service's log because no
+mail server is configured in the test.
 
-* **Fresh start:** sign-in page renders; signed-out `/` redirects to `/login`; backend reports Better Auth
-  with sign-up off; `/api/auth/sign-up/email` blocked; SSO providers endpoint answers.
-* **First admin:** `invite-admin.js` prints a one-time link; the person enters **their own email**
-  (the owner's test address) and password and is signed in with an httpOnly cookie; the link cannot be
-  reused; the backend sees the admin by email.
-* **Empty workspace:** no datasets, conversations, artifacts, starter questions, projects or legacy
-  dashboards.
-* **Upload:** CSV accepted, listed, rows readable; an `.exe` refused.
-* **Isolation:** an invited analyst cannot see or read the admin's private upload, cannot open the admin
-  console, create invites, see the agent map, or open the admin's conversation.
-* **Roles:** admin promotes the analyst to manager; the manager can read the admin console but cannot
+* **Fresh start:** the sign-in page renders; a signed-out visitor is sent to `/login`; the sign-in
+  options report email verification and forgot-password on, and no emailed-code step.
+* **First Super Admin:** `invite-admin.js --email` prints a one-time link; a different email is refused
+  (403); the right person sets a password and is signed in with an httpOnly cookie; the link cannot be
+  reused; the backend sees them as `super_admin`.
+* **Empty workspace:** no datasets, conversations, artifacts, starter questions or projects.
+* **Data cards:** CSV and Excel uploads are imported; the original file downloads byte-for-byte; the
+  original-vs-standardized view answers; a PDF renamed to `.csv` is refused with "no OCR"; an `.exe` is
+  refused; the import history lists the completed and the failed job with the stage it stopped at.
+* **Isolation:** an invited analyst cannot see or read the admin's private upload, open the admin
+  console, create invites, open the agent map, or open the admin's conversation. The admin does not see
+  the analyst's private upload either.
+* **Roles:** the admin makes the analyst a Data Manager, who can then read the admin console but cannot
   change users.
-* **Password link:** sets a new password, kills the old session, new password works, wrong one refused.
-* **Sign-out:** succeeds and the session is rejected by the backend afterwards.
+* **Admin password link:** sets a new password, ends the old session, the new password works, a wrong
+  one is refused.
+* **Forgot password by email:** the answer is identical for a known and an unknown address; the emailed
+  link lands on the reset page with a token; the token works once; the old password stops working.
+* **Sign-up with email verification:** sign-up gives no session; signing in before confirming returns
+  `EMAIL_NOT_VERIFIED`; the emailed link confirms the address and signs the person in as an Analyst
+  with an empty workspace; a role sent with sign-up is ignored.
+* **No second step:** the two-factor and emailed-code endpoints return 404.
+* **Sign-out:** succeeds, and the backend rejects the session afterwards.
 
-## New automated tests in this work
+## Automated tests by area
 
-| File | Covers |
-|---|---|
-| `auth-service/test/auth.test.js` (12) | invite create/accept/reuse/expiry/revoke, no sign-up, lockout, reset links, internal secret, admin-only internal endpoints, role changes, ban |
-| `auth-service/test/sso.test.js` (5) | providers listed only when configured, unknown provider refused, SSO cannot create accounts, foreign callback refused |
-| `tests/test_better_auth_mode.py` (13) | session resolve and mirror, 401/503, local login off, caching, conversation isolation, manager read-only, invites, role guards, ban revokes keys, reset link audit, API keys |
-| `tests/test_hardening.py` (43) | agent map scope, A2A task ownership, CSRF on /ask and /a2a, remote images and injection in generated UI, PII on secondary reads, internal/staging collections, private uploads, neutral name collision, explorer PII filters, cleanup on delete, opportunity intent |
-| `tests/test_production_config.py` (3) | production guard for unsafe settings |
-| `tests/test_concurrent_users.py` (2) | three people in parallel, interleaved requests: each sees only their own datasets, rows and conversations; per-request dataset scope under threads |
-| `auth-service/test/mfa.test.js` (7) | MFA enable/confirm, no session without code, wrong/right code, backup code once, admin reset MFA, passkey options bound to the site |
-| `auth-service/test/signup.test.js` (4) | open sign-up: standard role only, no role injection, duplicate/weak/cross-site refused, admin endpoints still blocked |
-| `tests/test_agent_api.py` (+2) | MCP UI escaping / no external loads, MCP HTTP bearer token |
+| File | Tests | Covers |
+|---|---|---|
+| `tests/test_permissions.py` | 37 | role matrix over real routes, private uploads, Data Manager scope, Admin cannot touch administrators, nobody changes their own role, last Super Admin protected, forged roles ignored, permission overrides, refused actions audited |
+| `tests/test_better_auth_mode.py` | 13 | session resolve and mirror, 401 / 503, caching, conversation isolation, invites, role guards, suspension revokes API keys, password-link audit |
+| `tests/test_admin.py` | 7 | admin console endpoints |
+| `tests/test_analytics.py` | 10 | admin analytics from stored events, periods, empty states, CSV export |
+| `tests/test_data_pipeline.py` | 25 | format detection from file bytes, unsupported files refused, originals kept and shared by hash, staged jobs, failure stage, retry once, original vs standardized, private originals, viewers cannot upload or download, delete removes unused originals |
+| `auth-service/test/auth.test.js` | | invites (create, accept, reuse, expiry, revoke), lockout, password links, internal secret, admin-only internal endpoints, suspension |
+| `auth-service/test/roles.test.js` | | five roles, legacy role migration, escalation rules, sessions list, bootstrap script |
+| `auth-service/test/email-links.test.js` | | email verification, forgot / reset password, no account enumeration, bound invites, API keys revoked on reset |
+| `auth-service/test/signup.test.js` | | open sign-up: Analyst only, no role injection, duplicates and weak passwords refused |
+| `auth-service/test/sso.test.js` | | providers listed only when configured, unknown provider refused, foreign callback refused |
+
+The remaining backend tests (368) cover chat, query validation, guardrails, datasets, explorer,
+analytics lab, monitors, agents, MCP and hardening, and pass unchanged.
 
 ## Not tested
 
-* Google / Microsoft SSO against the real providers (needs client ids; the code paths are covered with
-  the providers configured as test values).
-* Cloudflare Workers and Render deployments (deferred).
-* Browser-level UI automation (clicking through pages in a real browser). The e2e run covers
-  the same flows at the HTTP level through the real frontend server.
+* **Google and Microsoft sign-in against the real providers.** This needs your own OAuth client id and
+  secret. The code paths are covered with test values; a real sign-in was not performed or simulated.
+* **Real email delivery.** No working SMTP login was available. The emails' content and links are
+  tested; delivery through a mail server is not.
+* **Cloudflare and Render deployments.** Nothing was deployed.
+* **Browser-level UI automation.** The end-to-end run covers the same flows at the HTTP level through
+  the real frontend server; pages were not clicked through in a browser.

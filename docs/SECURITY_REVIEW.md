@@ -17,7 +17,7 @@ Every fix below has an automated test (see TESTING_REPORT.md).
 | CSRF | auth service checks Origin on onboarding POSTs; backend checks Origin on state-changing requests, now including `/ask` and `/a2a` |
 | SSO account takeover | linking only to an existing account with the same verified email; Microsoft trusted only with a specific tenant |
 | Auth service down | backend returns 503, never treats the user as signed in |
-| MFA | optional TOTP + encrypted single-use backup codes; passkeys (WebAuthn, user verification required, bound to the site); admin reset audited |
+| Second factor | none by design: the standard Better Auth email + password flow with email verification; optional passkeys (WebAuthn, user verification required, bound to the site) with `PASSKEYS=true` |
 | Concurrent users | per-request dataset scope in a context variable (copied into worker threads); caches keyed by scope; lab cache made atomic (a race could pair one user's scope with another's result) |
 
 ## Authorization and isolation (fixed in this work)

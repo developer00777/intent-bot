@@ -20,7 +20,8 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from backend import projects
-from backend.admin import _audit, require_member
+from backend import permissions
+from backend.admin import _audit
 from backend.auth import require_user
 from backend.config import settings
 from backend.db import db, project_scope
@@ -146,21 +147,21 @@ def _public(doc):
 
 def _mine(monitor_id, user):
     doc = monitors.find_one({"_id": monitor_id})
-    if not doc or (doc["owner"] != user["username"] and user.get("role") != "admin"):
+    if not doc or (doc["owner"] != user["username"] and not permissions.has(user, "datasets:manage")):
         raise _bad("not_found", "Monitor not found.", 404)
     return doc
 
 
 @router.get("")
 def list_monitors(user=Depends(require_user)):
-    query = {} if user.get("role") == "admin" else {"owner": user["username"]}
+    query = {} if permissions.has(user, "datasets:manage") else {"owner": user["username"]}
     docs = [_public(d) for d in monitors.find(query).sort("created_at", -1).limit(200)]
     return {"monitors": docs, "alerts": sum(1 for d in docs if d["last_status"] == "triggered"),
             "interval_minutes": settings.monitor_interval_minutes}
 
 
 @router.post("", status_code=201)
-def create_monitor(payload: MonitorIn, user=Depends(require_member)):
+def create_monitor(payload: MonitorIn, user=Depends(permissions.require("monitors:manage", session_only=True))):
     if monitors.count_documents({"owner": user["username"]}) >= MAX_PER_USER:
         raise _bad("quota", f"You can keep up to {MAX_PER_USER} monitors.", 409)
     if payload.collection not in projects.allowed_collections(user, None):
@@ -175,14 +176,14 @@ def create_monitor(payload: MonitorIn, user=Depends(require_member)):
 
 
 @router.post("/{monitor_id}/check")
-def check_monitor(monitor_id: str, user=Depends(require_user)):
+def check_monitor(monitor_id: str, user=Depends(permissions.require("monitors:manage"))):
     doc = _mine(monitor_id, user)
     check = evaluate(doc, user if doc["owner"] == user["username"] else None)
     return {"monitor": _public(monitors.find_one({"_id": monitor_id})), "check": {**check, "at": check["at"].isoformat()}}
 
 
 @router.delete("/{monitor_id}")
-def delete_monitor(monitor_id: str, user=Depends(require_member)):
+def delete_monitor(monitor_id: str, user=Depends(permissions.require("monitors:manage", session_only=True))):
     doc = _mine(monitor_id, user)
     monitors.delete_one({"_id": doc["_id"]})
     _audit(user, "monitor.delete", monitor_id, {})

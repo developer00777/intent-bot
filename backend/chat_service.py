@@ -26,6 +26,7 @@ from backend.geo import build_geo_payload
 from backend.guardrails import GuardrailViolation, check_question
 from backend.insights import result_insights
 from backend.jev_router import interpret_route, route_question
+from backend import permissions
 from backend.observability import finish_trace, logger, record_span, start_trace
 from backend.query_repair import normalize_query
 from backend.openui_validator import validate as validate_openui
@@ -53,7 +54,8 @@ def model_options(user=None):
     choosing the most expensive model; paid plans and administrators may pick.
     """
 
-    if user is not None and user.get("role") != "admin"             and (user.get("plan") or settings.default_plan) == "free":
+    if (user is not None and not permissions.has(user, "usage:unlimited")
+            and (user.get("plan") or settings.default_plan) == "free"):
         return [settings.openui_model]
     options = list(settings.openui_model_options)
     if settings.openui_model not in options:
@@ -752,6 +754,8 @@ class ChatRun:
                 if isinstance(stage, dict) and "$unionWith" in stage:
                     union = stage["$unionWith"]
                     names.add(union if isinstance(union, str) else (union or {}).get("coll"))
+        # Which datasets this answer read (usage analytics; names only, never values).
+        self.trace.collections = sorted(n for n in names if isinstance(n, str))
         names.discard(None)
         if not names:
             return []

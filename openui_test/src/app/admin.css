@@ -340,8 +340,131 @@
   .qc-admin-add { animation: none; transition: none; }
 }
 
-.qc-admin-mfa {
-  display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; padding: 1px 7px; border-radius: 99px;
-  font-size: 11.5px; font-weight: 650; color: var(--qc-ink-3); background: color-mix(in srgb, var(--qc-ink) 6%, transparent);
+
+/* ---------------------------------------------------------------------------
+   Five-role admin console: filters, audit log, role matrix, person details,
+   analytics insights. Colours come from the theme tokens (light and dark).
+   --------------------------------------------------------------------------- */
+
+.qc-sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0;
 }
-.qc-admin-mfa.is-on { color: #16a34a; background: color-mix(in srgb, #16a34a 13%, transparent); }
+
+.qc-admin-toolbar .qc-select { min-height: 38px; }
+.qc-admin-toolbar__end { margin-left: auto; }
+.qc-admin-filters { row-gap: 8px; }
+.qc-admin-date { display: inline-flex; align-items: center; gap: 6px; color: var(--qc-ink-3); font-size: 12px; font-weight: 650; }
+.qc-admin-date .qc-input { min-height: 38px; padding: 4px 10px; }
+.qc-admin-subtabs { margin-bottom: 4px; align-self: flex-start; }
+
+.qc-admin-empty { margin: 18px 0; text-align: center; }
+.qc-admin-footnote { margin: 4px 2px 0; font-size: 12px; }
+
+/* Facts: label over value, in a responsive grid */
+.qc-admin-facts {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 10px 16px; margin: 12px 0 0;
+}
+.qc-admin-facts div { display: grid; gap: 2px; min-width: 0; }
+.qc-admin-facts dt { color: var(--qc-ink-3); font-size: 11.5px; font-weight: 650; }
+.qc-admin-facts dd { margin: 0; color: var(--qc-ink); font-size: 14px; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+
+/* Simple list rows (weakest datasets, devices) */
+.qc-admin-list { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.qc-admin-list li {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px;
+  padding: 8px 10px; border: 1px solid var(--qc-line); border-radius: 10px;
+}
+.qc-admin-list li .qc-muted { flex-basis: 100%; font-size: 12.5px; }
+
+/* Open invitations */
+.qc-admin-invites { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
+.qc-admin-invites li { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.qc-admin-invites li .qc-ghost-button { margin-left: auto; }
+
+/* What stands out */
+.qc-admin-insights ul { display: grid; gap: 10px; margin: 0; padding: 0; list-style: none; }
+.qc-admin-insights li { display: flex; gap: 10px; align-items: flex-start; }
+.qc-admin-insights li > svg { flex: none; margin-top: 2px; color: var(--qc-accent); }
+.qc-admin-insights li.is-warning > svg { color: var(--qc-series-3); }
+.qc-admin-insights li.is-good > svg { color: var(--qc-success); }
+.qc-admin-insights li div { display: grid; gap: 2px; }
+.qc-admin-insights li span { color: var(--qc-ink-3); font-size: 13px; }
+
+/* Outcome pill in the audit log */
+.qc-admin-outcome {
+  display: inline-flex; align-items: center; margin-left: 6px; padding: 1px 8px;
+  border-radius: 999px; font-size: 11.5px; font-weight: 650;
+  background: color-mix(in srgb, var(--qc-success) 14%, transparent); color: var(--qc-success);
+}
+.qc-admin-outcome.is-denied { background: color-mix(in srgb, var(--qc-danger) 14%, transparent); color: var(--qc-danger); }
+.qc-admin-outcome.is-failure { background: color-mix(in srgb, var(--qc-series-3) 18%, transparent); color: var(--qc-series-3); }
+.qc-admin-audit td { vertical-align: top; }
+.qc-admin-audit code { font-size: 12.5px; }
+.qc-admin-audit__details { display: block; margin-top: 2px; font-size: 12px; overflow-wrap: anywhere; }
+.qc-admin-pager {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 10px;
+  padding: 10px 14px; border-top: 1px solid var(--qc-line);
+}
+.qc-admin-pager > .qc-muted:first-child { margin-right: auto; }
+
+/* Role cards and matrix */
+.qc-admin-roles { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; }
+.qc-admin-roles .qc-set-card__title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.qc-admin-roles .qc-set-card p { margin: 6px 0 0; font-size: 13px; }
+.qc-admin-matrix th[scope="row"] { display: grid; gap: 2px; font-weight: 500; text-align: left; }
+.qc-admin-matrix th[scope="row"] code { color: var(--qc-ink-3); font-size: 11.5px; font-weight: 400; }
+.qc-admin-matrix .is-center { text-align: center; }
+.qc-admin-matrix__group th {
+  padding-top: 14px; color: var(--qc-ink-3); font-size: 11.5px; font-weight: 700;
+  letter-spacing: 0.04em; text-transform: uppercase; text-align: left;
+}
+.qc-admin-matrix__yes { color: var(--qc-success); vertical-align: middle; }
+.qc-admin-matrix__no { color: color-mix(in srgb, var(--qc-ink) 28%, transparent); vertical-align: middle; }
+.qc-admin-matrix tbody tr:hover td, .qc-admin-matrix tbody tr:hover th[scope="row"] { background: color-mix(in srgb, var(--qc-accent) 5%, transparent); }
+
+/* Person details (expanded row) */
+.qc-admin-detail {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 14px;
+  padding: 6px 4px 14px;
+}
+.qc-admin-detail__block {
+  min-width: 0; padding: 12px 14px; border: 1px solid var(--qc-line); border-radius: 12px;
+  background: color-mix(in srgb, var(--qc-ink) 2%, transparent);
+}
+.qc-admin-detail__block h4 { display: flex; align-items: center; gap: 6px; margin: 0 0 8px; font-size: 13px; }
+.qc-admin-detail__block > p { margin: 0 0 8px; font-size: 12.5px; }
+.qc-admin-detail .qc-admin-facts { margin: 0; }
+.qc-admin-detail .qc-admin-timeline { max-height: 320px; overflow: auto; }
+.qc-admin-verified { margin-left: 4px; vertical-align: -2px; color: var(--qc-success); }
+.qc-icon-button.is-open svg { transform: rotate(180deg); }
+.qc-icon-button svg { transition: transform 160ms ease; }
+
+/* Permission overrides */
+.qc-admin-override { display: grid; grid-template-columns: 100px 1fr; gap: 6px 10px; align-items: start; margin-top: 10px; }
+.qc-admin-override > span { padding-top: 4px; color: var(--qc-ink-3); font-size: 12px; font-weight: 650; }
+.qc-admin-override > .qc-select { grid-column: 2; justify-self: start; max-width: 100%; }
+.qc-admin-override__actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-top: 12px; }
+.qc-admin-chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0; padding: 0; list-style: none; }
+.qc-admin-chips li {
+  display: inline-flex; align-items: center; gap: 4px; padding: 2px 4px 2px 9px;
+  border-radius: 999px; font-size: 12px;
+}
+.qc-admin-chips li.is-grant { background: color-mix(in srgb, var(--qc-success) 14%, transparent); color: var(--qc-success); }
+.qc-admin-chips li.is-deny { background: color-mix(in srgb, var(--qc-danger) 14%, transparent); color: var(--qc-danger); }
+.qc-admin-chips button {
+  display: inline-grid; place-items: center; width: 18px; height: 18px; padding: 0;
+  border: 0; border-radius: 999px; background: transparent; color: inherit; cursor: pointer;
+}
+.qc-admin-chips button:hover { background: color-mix(in srgb, currentColor 16%, transparent); }
+.qc-admin-chips button:focus-visible { outline: 2px solid var(--qc-focus, var(--qc-accent)); outline-offset: 1px; }
+
+@media (max-width: 720px) {
+  .qc-admin-toolbar__end { margin-left: 0; }
+  .qc-admin-override { grid-template-columns: 1fr; }
+  .qc-admin-override > .qc-select { grid-column: 1; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .qc-icon-button svg { transition: none; }
+}

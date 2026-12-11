@@ -44,7 +44,7 @@ def test_plan_switch(logged_in, monkeypatch):
     monkeypatch.setattr(account, "settings", replace(account.settings, self_service_plans=True))
     assert logged_in.post("/api/account/plan", json={"plan": "pro"}).json() == {"plan": "pro"}
     assert logged_in.get("/api/account/overview").json()["plan"] == "pro"
-    assert logged_in.get("/api/auth/me").json()["user"]["plan"] == "pro"
+    assert logged_in.get("/api/session").json()["user"]["plan"] == "pro"
     assert logged_in.post("/api/account/plan", json={"plan": "platinum"}).status_code == 400
 
 
@@ -122,5 +122,5 @@ def test_profile_and_password_change(logged_in, user):
     )
     assert ok.status_code == 200
     # The current session keeps working; the new password signs in.
-    assert logged_in.get("/api/auth/me").status_code == 200
+    assert logged_in.get("/api/session").status_code == 200
     assert logged_in.post("/api/auth/login", json={"username": "tester", "password": "another-pass-1"}).status_code == 200

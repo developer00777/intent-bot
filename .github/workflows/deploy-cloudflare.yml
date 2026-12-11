@@ -25,9 +25,9 @@ jobs:
     env:
       CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
       CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-      BACKEND_URL: ${{ vars.BACKEND_URL || 'https://queryable-chatbot-api.onrender.com' }}
+      BACKEND_URL: ${{ vars.BACKEND_URL || 'https://intentbot-api.onrender.com' }}
       # Better Auth service (email-code sign-in); /api/auth/* is sent there when set
-      AUTH_URL: ${{ vars.AUTH_URL }}
+      AUTH_URL: ${{ vars.AUTH_URL || 'https://intentbot-auth.onrender.com' }}
     steps:
       - name: Check secrets
         id: check

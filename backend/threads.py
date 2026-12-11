@@ -20,7 +20,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 
 from backend.artifacts import delete_for_thread
-from backend.auth import require_user
+from backend import permissions
 from backend.db import db
 
 threads = db["chat_threads"]
@@ -91,7 +91,7 @@ class UpdateThread(BaseModel):
 
 
 @router.get("/get")
-def list_threads(cursor: str | None = None, user=Depends(require_user)):
+def list_threads(cursor: str | None = None, user=Depends(permissions.require("conversations:read"))):
     query = {"username": user["username"]}
     if cursor:
         try:
@@ -109,7 +109,7 @@ def list_threads(cursor: str | None = None, user=Depends(require_user)):
 
 
 @router.post("/create")
-def create_thread(payload: CreateThread, user=Depends(require_user)):
+def create_thread(payload: CreateThread, user=Depends(permissions.require("conversations:create"))):
     first = payload.messages[0] if payload.messages else {}
     title = " ".join(message_text(first).split())[:60] or "New conversation"
     now = _now_ms()
@@ -126,7 +126,7 @@ def create_thread(payload: CreateThread, user=Depends(require_user)):
 
 
 @router.get("/get/{thread_id}")
-def get_messages(thread_id: str, user=Depends(require_user)):
+def get_messages(thread_id: str, user=Depends(permissions.require("conversations:read"))):
     doc = threads.find_one({"_id": thread_id, "username": user["username"]}, {"messages": 1})
     if not doc:
         raise HTTPException(status_code=404, detail={"code": "not_found", "message": "Conversation not found."})
@@ -134,7 +134,7 @@ def get_messages(thread_id: str, user=Depends(require_user)):
 
 
 @router.patch("/update/{thread_id}")
-def update_thread(thread_id: str, payload: UpdateThread, user=Depends(require_user)):
+def update_thread(thread_id: str, payload: UpdateThread, user=Depends(permissions.require("conversations:update"))):
     doc = get_owned(thread_id, user["username"])
     if payload.title is not None:
         title = " ".join(payload.title.split())[:120] or doc.get("title")
@@ -144,7 +144,7 @@ def update_thread(thread_id: str, payload: UpdateThread, user=Depends(require_us
 
 
 @router.delete("/delete/{thread_id}")
-def delete_thread(thread_id: str, user=Depends(require_user)):
+def delete_thread(thread_id: str, user=Depends(permissions.require("conversations:delete"))):
     get_owned(thread_id, user["username"])
     threads.delete_one({"_id": thread_id, "username": user["username"]})
     delete_for_thread(thread_id, user["username"])

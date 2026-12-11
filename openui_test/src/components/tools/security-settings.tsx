@@ -1,22 +1,18 @@
 "use client";
 
 import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { Check, Copy, Download, Fingerprint, KeyRound, LogOut, Monitor, ShieldCheck, ShieldOff, Smartphone, Trash2 } from "lucide-react";
+import { Check, Fingerprint, KeyRound, LogOut, Monitor, Smartphone, Trash2 } from "lucide-react";
 
 import { errorMessage } from "@/lib/api";
 
 /**
  * Settings → Security (Better Auth accounts only).
  *
- *  - Two-step verification (MFA): an authenticator app (Google Authenticator,
- *    Microsoft Authenticator, 1Password, Authy…) gives a 6-digit code that is
- *    asked for after the password. Turning it on: confirm the password, scan
- *    the QR code, save the 10 backup codes, enter the first code to confirm.
- *  - Passkeys: sign in with fingerprint, face or the device PIN instead of a
- *    password. Each passkey is tied to this site and to one device/account.
- *  - Password: set one (accounts created with an emailed code have none) or
- *    change it, optionally signing out every other device.
+ *  - Password: change it (optionally signing out every other device), or set
+ *    one when the account was created with Google / Microsoft sign-in.
  *  - Signed-in devices: every active session; sign one out, or all others.
+ *  - Passkeys (only with PASSKEYS=true): sign in with fingerprint, face or the
+ *    device PIN. Each passkey is tied to this site and to one device/account.
  *
  * All calls go straight to the auth service (/api/auth/*) with the session cookie.
  */
@@ -53,47 +49,11 @@ function Status({ error, ok }: { error: string; ok: string }) {
   return null;
 }
 
-function BackupCodes({ codes }: { codes: string[] }) {
-  const [copied, setCopied] = useState(false);
-  const text = codes.join("\n");
-  const download = () => {
-    const url = URL.createObjectURL(new Blob([`Queryable Chatbot backup codes\nEach code works once.\n\n${text}\n`], { type: "text/plain" }));
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = "queryable-chatbot-backup-codes.txt";
-    link.click();
-    URL.revokeObjectURL(url);
-  };
-  return (
-    <div className="qc-sec-codes">
-      <p>Save these backup codes somewhere safe. Each one signs you in once if you lose your phone. They are shown only now.</p>
-      <ol>{codes.map((code) => <li key={code}><code>{code}</code></li>)}</ol>
-      <div className="qc-sec-actions">
-        <button type="button" className="qc-ghost-button" onClick={() => { void navigator.clipboard.writeText(text); setCopied(true); }}>
-          {copied ? <Check size={13} /> : <Copy size={13} />} {copied ? "Copied" : "Copy"}
-        </button>
-        <button type="button" className="qc-ghost-button" onClick={download}><Download size={13} /> Download</button>
-      </div>
-    </div>
-  );
-}
-
 export function SecurityTab() {
-  const [enabled, setEnabled] = useState<boolean | null>(null);
   const [passkeys, setPasskeys] = useState<Passkey[]>([]);
   const [passkeysOn, setPasskeysOn] = useState(false);
-  const [emailCodeOn, setEmailCodeOn] = useState(false);
   const [loadError, setLoadError] = useState("");
 
-  // MFA setup flow
-  const [step, setStep] = useState<"idle" | "password" | "scan" | "codes">("idle");
-  const [password, setPassword] = useState("");
-  const [qr, setQr] = useState("");
-  const [secret, setSecret] = useState("");
-  const [codes, setCodes] = useState<string[]>([]);
-  const [code, setCode] = useState("");
-  const [action, setAction] = useState<"enable" | "disable" | "regenerate">("enable");
-  const [mfaState, setMfaState] = useState({ error: "", ok: "" });
   const [keyState, setKeyState] = useState({ error: "", ok: "" });
   const [busy, setBusy] = useState("");
 
@@ -111,12 +71,10 @@ export function SecurityTab() {
   const load = useCallback(async () => {
     try {
       const session = await auth("/get-session");
-      setEnabled(Boolean(session?.user?.twoFactorEnabled));
       setCurrentId(session?.session?.id ?? "");
       setHasPassword(Boolean((await auth("/onboarding/password"))?.has_password));
       setDevices((await auth("/list-sessions")) ?? []);
       const features = await auth("/onboarding/providers");
-      setEmailCodeOn(Boolean(features?.email_code));
       const on = Boolean(features?.passkeys);
       setPasskeysOn(on);
       setPasskeys(on ? (await auth("/passkey/list-user-passkeys")) ?? [] : []);
@@ -129,63 +87,6 @@ export function SecurityTab() {
   useEffect(() => {
     void load(); // eslint-disable-line react-hooks/set-state-in-effect -- loads remote state once
   }, [load]);
-
-  const start = (next: "enable" | "disable" | "regenerate") => {
-    setAction(next);
-    setStep("password");
-    setPassword("");
-    setCodes([]);
-    setMfaState({ error: "", ok: "" });
-  };
-
-  const submitPassword = async (event: FormEvent) => {
-    event.preventDefault();
-    setBusy("mfa");
-    try {
-      if (action === "disable") {
-        await auth("/two-factor/disable", { method: "POST", body: { password } });
-        setStep("idle");
-        setMfaState({ error: "", ok: "Two-step verification is off." });
-        await load();
-      } else if (action === "regenerate") {
-        const body = await auth("/two-factor/generate-backup-codes", { method: "POST", body: { password } });
-        setCodes(body.backupCodes ?? []);
-        setStep("codes");
-        setMfaState({ error: "", ok: "New backup codes created. The old ones no longer work." });
-      } else {
-        const body = await auth("/two-factor/enable", { method: "POST", body: { password } });
-        const uri: string = body.totpURI;
-        const QRCode = (await import("qrcode")).default;
-        setQr(await QRCode.toDataURL(uri, { margin: 1, width: 200 }));
-        setSecret(new URL(uri).searchParams.get("secret") ?? "");
-        setCodes(body.backupCodes ?? []);
-        setCode("");
-        setStep("scan");
-      }
-      setPassword("");
-    } catch (err) {
-      setMfaState({ error: (err as Error).message, ok: "" });
-    } finally {
-      setBusy("");
-    }
-  };
-
-  const confirmCode = async (event: FormEvent) => {
-    event.preventDefault();
-    setBusy("mfa");
-    try {
-      await auth("/two-factor/verify-totp", { method: "POST", body: { code: code.replace(/\s+/g, "") } });
-      setStep("codes");
-      setMfaState({ error: "", ok: emailCodeOn
-        ? "Authenticator app added. At sign-in you can use it instead of the emailed code."
-        : "Two-step verification is on. You'll be asked for a code when you sign in with your password." });
-      await load();
-    } catch (err) {
-      setMfaState({ error: (err as Error).message, ok: "" });
-    } finally {
-      setBusy("");
-    }
-  };
 
   const addPasskey = async () => {
     setBusy("passkey");
@@ -233,7 +134,7 @@ export function SecurityTab() {
         setPwState({ error: "", ok: signOutOthers ? "Password changed. Other devices were signed out." : "Password changed." });
       } else {
         await auth("/onboarding/password", { method: "POST", body: { password: newPw } });
-        setPwState({ error: "", ok: "Password set. You can now sign in with it too, and add an authenticator app." });
+        setPwState({ error: "", ok: "Password set. You can now sign in with your email and this password too." });
       }
       setPwOpen(false);
       setCurrentPw("");
@@ -279,88 +180,13 @@ export function SecurityTab() {
     <>
       <section className="qc-set-card">
         <div className="qc-sec-head">
-          <span className={`qc-sec-icon ${enabled ? "is-on" : ""}`}>{enabled ? <ShieldCheck size={18} /> : <ShieldOff size={18} />}</span>
-          <div>
-            <h3 className="qc-set-card__title">Two-step verification</h3>
-            <p className="qc-sec-text">
-              {enabled === null ? "Checking…" : emailCodeOn
-                ? "On for everyone: each sign-in with a password also needs a 6-digit code sent to your email. You can add an authenticator app as another way to get codes."
-                : enabled
-                ? "On. After your password you enter a 6-digit code from your authenticator app."
-                : "Off. Add a second step so a stolen password alone can't open your account."}
-            </p>
-          </div>
-          <span className={`qc-sec-pill ${enabled ? "is-on" : ""}`}>{enabled ? "On" : "Off"}</span>
-        </div>
-
-        {step === "idle" && enabled !== null && (
-          <div className="qc-sec-actions">
-            {emailCodeOn ? (
-              hasPassword === false
-                ? <p className="qc-sec-text">To add an authenticator app, first set a password below.</p>
-                : <button type="button" className="qc-ghost-button" onClick={() => start("enable")}><ShieldCheck size={13} /> Add authenticator app</button>
-            ) : enabled ? (
-              <>
-                <button type="button" className="qc-ghost-button" onClick={() => start("regenerate")}><KeyRound size={13} /> New backup codes</button>
-                <button type="button" className="qc-ghost-button qc-ghost-button--danger" onClick={() => start("disable")}>Turn off</button>
-              </>
-            ) : (
-              <button type="button" className="qc-primary-button" onClick={() => start("enable")}><ShieldCheck size={13} /> Turn on</button>
-            )}
-          </div>
-        )}
-
-        {step === "password" && (
-          <form className="qc-set-form" onSubmit={submitPassword}>
-            <label htmlFor="qc-sec-password">Confirm your password</label>
-            <input id="qc-sec-password" className="qc-input" type="password" autoComplete="current-password" autoFocus
-              value={password} onChange={(e) => setPassword(e.target.value)} />
-            <div className="qc-sec-actions">
-              <button className="qc-primary-button" type="submit" disabled={!password || busy === "mfa"}>Continue</button>
-              <button className="qc-ghost-button" type="button" onClick={() => setStep("idle")}>Cancel</button>
-            </div>
-          </form>
-        )}
-
-        {step === "scan" && (
-          <form className="qc-sec-scan" onSubmit={confirmCode}>
-            {/* eslint-disable-next-line @next/next/no-img-element -- generated data: URL */}
-            {qr && <img src={qr} alt="QR code for your authenticator app" width={200} height={200} />}
-            <div className="qc-set-form">
-              <ol className="qc-sec-steps">
-                <li>Open an authenticator app (Google Authenticator, Microsoft Authenticator, 1Password, Authy).</li>
-                <li>Scan this QR code, or enter the key: <code className="qc-sec-secret">{secret}</code></li>
-                <li>Type the 6-digit code it shows.</li>
-              </ol>
-              <label htmlFor="qc-sec-code">Code from the app</label>
-              <input id="qc-sec-code" className="qc-input qc-sec-otp" inputMode="numeric" autoComplete="one-time-code" maxLength={6}
-                autoFocus placeholder="000000" value={code} onChange={(e) => setCode(e.target.value.replace(/\D/g, "").slice(0, 6))} />
-              <div className="qc-sec-actions">
-                <button className="qc-primary-button" type="submit" disabled={code.length !== 6 || busy === "mfa"}>Verify and turn on</button>
-                <button className="qc-ghost-button" type="button" onClick={() => setStep("idle")}>Cancel</button>
-              </div>
-            </div>
-          </form>
-        )}
-
-        {step === "codes" && codes.length > 0 && (
-          <>
-            <BackupCodes codes={codes} />
-            <div className="qc-sec-actions"><button type="button" className="qc-primary-button" onClick={() => setStep("idle")}>I saved them</button></div>
-          </>
-        )}
-        <Status {...mfaState} />
-      </section>
-
-      <section className="qc-set-card">
-        <div className="qc-sec-head">
           <span className={`qc-sec-icon ${hasPassword ? "is-on" : ""}`}><KeyRound size={18} /></span>
           <div>
             <h3 className="qc-set-card__title">Password</h3>
             <p className="qc-sec-text">
               {hasPassword === null ? "Checking…" : hasPassword
-                ? "You can sign in with your password (plus the second step) or with an emailed code."
-                : "You sign in with a code sent to your email. A password is optional."}
+                ? "You sign in with your email and this password."
+                : "You sign in with single sign-on. You can also set a password."}
             </p>
           </div>
           {!pwOpen && hasPassword !== null && (

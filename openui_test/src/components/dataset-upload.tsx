@@ -1,9 +1,11 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertTriangle, CheckCircle2, Clock, FileSpreadsheet, Info, MessageSquarePlus, Save, ShieldCheck, Upload, X } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Clock, FileSpreadsheet, Info, Maximize2, MessageSquarePlus, Save, ShieldCheck, Upload, X } from "lucide-react";
 
+import { FileViewer } from "@/components/file-viewer";
 import { authFetch, errorMessage } from "@/lib/api";
+import { track } from "@/lib/analytics";
 import { notifyProjectsChanged, type QualityReport } from "@/lib/project";
 
 /**
@@ -123,6 +125,7 @@ export function DatasetUpload({
   // Set when the server says this exact file is already loaded (409 duplicate_import).
   const [duplicate, setDuplicate] = useState<{ temporary: boolean } | null>(null);
   const [done, setDone] = useState<UploadResult | null>(null);
+  const [viewing, setViewing] = useState(false);
   const [dragging, setDragging] = useState(false);
   const input = useRef<HTMLInputElement>(null);
 
@@ -168,6 +171,9 @@ export function DatasetUpload({
     setBusy("upload");
     setError("");
     setDuplicate(null);
+    const format = (file.name.split(".").pop() ?? "").toLowerCase().slice(0, 8);
+    const started = performance.now();
+    track("file_upload_started", { format, size_kb: Math.round(file.size / 1024), mode, temporary });
     try {
       const response = await authFetch("/api/catalog/upload", {
         method: "POST",
@@ -180,8 +186,15 @@ export function DatasetUpload({
         const body = await response.clone().json().catch(() => null);
         if (body?.detail?.code === "duplicate_import") setDuplicate({ temporary });
       }
-      if (!response.ok) throw new Error(await errorMessage(response, "The import failed."));
+      if (!response.ok) {
+        track("file_upload_failed", { format, status: response.status, duration_ms: Math.round(performance.now() - started) });
+        throw new Error(await errorMessage(response, "The import failed."));
+      }
       const result = (await response.json()) as UploadResult;
+      track("file_upload_success", {
+        format, rows: result.rows_imported, mode: result.mode, temporary: Boolean(result.temporary),
+        duration_ms: Math.round(performance.now() - started),
+      });
       setDone(result);
       notifyProjectsChanged();
       onDone?.(result);
@@ -217,6 +230,9 @@ export function DatasetUpload({
           </p>
         </div>
         <div className="qc-upload__actions">
+          <button type="button" className="qc-ghost-button" onClick={() => setViewing(true)}>
+            <Maximize2 size={15} /> Open file
+          </button>
           {onAsk && (
             <button type="button" className="qc-primary-button" onClick={() => onAsk(done)}>
               <MessageSquarePlus size={15} /> Ask about it
@@ -226,6 +242,7 @@ export function DatasetUpload({
             {onCancel ? "Close" : "Add another"}
           </button>
         </div>
+        {viewing && <FileViewer name={done.name} label={done.label} onClose={() => setViewing(false)} />}
       </div>
     );
   }

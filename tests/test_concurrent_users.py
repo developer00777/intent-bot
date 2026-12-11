@@ -13,7 +13,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend import data_catalog, schema_discovery, threads
-from backend.auth import create_user, sessions, users
+from backend.auth import users
+from tests.authkit import create_user, sessions
 from backend.db import business_collection_names, db, project_scope
 
 PEOPLE = {
@@ -30,7 +31,7 @@ def three_people(app_client):
     clients = {}
     for name, (password, filename, _, base) in PEOPLE.items():
         users.delete_many({"username": name})
-        create_user(name, password, name.title(), role="analyst")
+        create_user(name, password, name.title(), role="user")
         client = TestClient(main.app)
         assert client.post("/api/auth/login", json={"username": name, "password": password}).status_code == 200
         csv = f"region,revenue\nNorth,{base}\nSouth,{base + 1}\n".encode()
