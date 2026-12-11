@@ -229,7 +229,7 @@ def quality_insights(name, docs, columns):
             "high", "counted directly on every analysed record",
             "Empty strings and nulls are counted; placeholder values like 'N/A' are not.",
             min(1.0, 0.4 + share),
-            chart={"type": "bars", "rows": [{"label": _pretty(c), "value": round(s * 100, 1)} for c, s in gaps[:10]],
+            chart={"type": "bars", "rows": [{"label": _pretty(c), "value": round(s, 4)} for c, s in gaps[:10]],
                    "format": "percent"},
         ))
     keys = Counter(tuple(sorted((k, str(v)) for k, v in d.items() if k != "_id")) for d in docs)
@@ -590,6 +590,45 @@ def tag_insights(insights):
     return insights
 
 
+def one_per_kind(insights):
+    """The strongest insight of each kind, so every card on the page is a different type."""
+
+    best = {}
+    for ins in sorted(insights, key=lambda i: -i["priority"]):
+        best.setdefault(ins["kind"], ins)
+    return list(best.values())
+
+
+def descriptive_insights(name, docs, columns, metric, label, patterns):
+    """What the data looks like (backend.data_views), so every dataset gets a full, varied page.
+
+    One card per kind: a view that repeats a pattern already reported (the
+    same scatter as a strong correlation) is left out.
+    """
+
+    from backend import data_views
+
+    try:
+        views = data_views.build(name, docs, columns, metric, label)
+    except Exception:  # noqa: BLE001 - the pattern insights are still returned
+        from backend.observability import logger
+        logger.warning("descriptive insights failed for %s", name, exc_info=True)
+        return []
+    views.sort(key=lambda v: -v["impact"])
+    out = []
+    for view in data_views.pick(views, exclude={i["kind"] for i in patterns}):
+        ins = _insight(
+            view["kind"], view["category"], view["title"], view["finding"], view["numbers"], view["why"],
+            {"dataset": name, "columns": view["columns"], "method": view["method"]},
+            view["recommendation"], "high", "counted directly on every analysed record",
+            view["limitations"], view["impact"] * 0.9, chart=view["chart"],
+        )
+        ins["tags"] = ["data quality"] if view["category"] == "data quality" else []
+        ins["ask"] = view["ask"]
+        out.append(ins)
+    return out
+
+
 # ---------------------------------------------------------------- entry point
 
 
@@ -602,8 +641,13 @@ def load(collection, max_rows=MAX_ROWS):
     return list(coll.find({}, {"_id": 0}).limit(max_rows)), total, False
 
 
-def analyze(collection, docs=None, max_rows=MAX_ROWS):
-    """All insights for one dataset, ranked. ``docs`` can be passed for tests."""
+def analyze(collection, docs=None, max_rows=MAX_ROWS, descriptive=True):
+    """All insights for one dataset, ranked. ``docs`` can be passed for tests.
+
+    ``descriptive`` adds the data_views cards (new chart types). The API only
+    sends them to clients that ask (``views=1``), so an older deployed
+    frontend, which draws bars, trend and scatter only, keeps working.
+    """
 
     if docs is None:
         docs, total, sampled = load(collection, max_rows)
@@ -629,6 +673,9 @@ def analyze(collection, docs=None, max_rows=MAX_ROWS):
             from backend.observability import logger
             logger.warning("insight builder failed for %s", collection, exc_info=True)
     tag_insights(found)
+    found = one_per_kind(found)
+    if descriptive:
+        found.extend(descriptive_insights(collection, docs, columns, metric, label, found))
     if sampled:
         for ins in found:
             ins["limitations"] += f" Computed on a random sample of {len(docs):,} of {total:,} records."

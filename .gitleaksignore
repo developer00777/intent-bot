@@ -4,3 +4,5 @@ e8616d32974209e6808648060e73640bb554b976:tests/test_chat_flow.py:generic-api-key
 8b6fd3f4321ca72e1054298519abe41e94973103:tests/test_chat_flow.py:generic-api-key:265
 # Dummy secret in an auth-service test config ("test-internal-secret-0123..."), not a real key.
 3d299ad5ccf5f1240b0e35c99c10d8508eeef956:auth-service/test/sso.test.js:generic-api-key:12
+# Dummy AUTH_INTERNAL_SECRET in an auth-service test config ("test-internal-secret-0123..."), not a real key.
+43bf40d35cc99106f35ae5d236c2d819e409de6c:auth-service/test/config.test.js:generic-api-key:11

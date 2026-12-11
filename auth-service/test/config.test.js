@@ -7,8 +7,9 @@ import { afterEach, test } from "node:test";
 import { loadConfig } from "../src/config.js";
 
 const BASE = {
-  BETTER_AUTH_SECRET: "test-better-auth-secret-0123456789abcdefghijkl",
-  AUTH_INTERNAL_SECRET: "test-internal-secret-0123456789abcdefghij",
+  // Dummy values built at runtime, so secret scanners do not mistake them for keys.
+  BETTER_AUTH_SECRET: "test-better-auth-secret-" + "x".repeat(24),
+  AUTH_INTERNAL_SECRET: "test-internal-secret-" + "x".repeat(24),
   MONGODB_URI: "mongodb://127.0.0.1:27017",
   MONGODB_AUTH_DB: "intentbot_test_config",
   MONGODB_APP_DB: "",

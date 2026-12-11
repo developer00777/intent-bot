@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { ExternalLink, FileText, Image as ImageIcon, Maximize2, Minimize2, X, ZoomIn, ZoomOut } from "lucide-react";
 
 import { track } from "@/lib/analytics";
@@ -63,7 +64,10 @@ export function DocumentPreview({ file, onClose }: { file: File; onClose: () => 
   };
   const size = file.size < 1024 * 1024 ? `${(file.size / 1024).toFixed(1)} KB` : `${(file.size / 1024 / 1024).toFixed(1)} MB`;
 
-  return (
+  // Rendered on <body>: inside a panel with a transform or backdrop filter a
+  // fixed overlay is confined to that panel (it showed at half the screen).
+  if (typeof document === "undefined") return null;
+  return createPortal(
     <div className="fv-backdrop" role="presentation" onMouseDown={(event) => {
       if (event.target === event.currentTarget) onClose();
     }}>
@@ -119,6 +123,7 @@ export function DocumentPreview({ file, onClose }: { file: File; onClose: () => 
           )}
         </div>
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }

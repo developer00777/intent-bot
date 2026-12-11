@@ -1,6 +1,7 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from "react";
+import { createPortal } from "react-dom";
 import {
   ArrowDown, ArrowUp, ChevronFirst, ChevronLast, ChevronLeft, ChevronRight, Download, FileSpreadsheet,
   Info, Maximize2, Minimize2, Search, X, ZoomIn, ZoomOut,
@@ -111,7 +112,8 @@ export function FileViewer({ name, label, onClose }: { name: string; label?: str
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(true);
   const [fullscreen, setFullscreen] = useState(false);
-  const [showReport, setShowReport] = useState(false);
+  // Open by default: the preprocessing and standardization steps are part of what the viewer shows.
+  const [showReport, setShowReport] = useState(true);
   const shell = useRef<HTMLDivElement>(null);
   const closeButton = useRef<HTMLButtonElement>(null);
   const opened = useRef(false);
@@ -279,7 +281,10 @@ export function FileViewer({ name, label, onClose }: { name: string; label?: str
     );
   };
 
-  return (
+  // Rendered on <body>: inside a panel with a transform or backdrop filter a
+  // fixed overlay is confined to that panel (it showed at half the screen).
+  if (typeof document === "undefined") return null;
+  return createPortal(
     <div className="fv-backdrop" role="presentation" onMouseDown={(event) => {
       if (event.target === event.currentTarget) onClose();
     }}>
@@ -421,35 +426,51 @@ export function FileViewer({ name, label, onClose }: { name: string; label?: str
           </footer>
         )}
       </div>
-    </div>
+    </div>,
+    document.body,
   );
 }
 
-/** What was read from the file and every change made to it (numbers come from the server). */
+/** What was read from the file and every change made to it, as data cards (numbers come from the server). */
 export function ProcessingReport({ report }: { report: Report }) {
+  const cards: { label: string; value: string; tone?: "warn" }[] = [
+    { label: "Rows", value: report.rows.toLocaleString() },
+    { label: "Columns", value: String(report.columns) },
+    ...(report.sheets != null ? [{ label: "Sheets in file", value: String(report.sheets) }] : []),
+    { label: "Missing values", value: report.missing_values.toLocaleString(), tone: report.missing_values ? "warn" as const : undefined },
+    { label: "Duplicate rows", value: report.duplicate_rows.toLocaleString(), tone: report.duplicate_rows ? "warn" as const : undefined },
+  ];
   return (
     <section className="fv-report" aria-label="Processing report">
-      <dl>
-        <div><dt>Rows</dt><dd>{report.rows.toLocaleString()}</dd></div>
-        <div><dt>Columns</dt><dd>{report.columns}</dd></div>
-        {report.sheets != null && <div><dt>Sheets in file</dt><dd>{report.sheets}</dd></div>}
-        <div><dt>Missing values</dt><dd>{report.missing_values.toLocaleString()}</dd></div>
-        <div><dt>Duplicate rows</dt><dd>{report.duplicate_rows.toLocaleString()}</dd></div>
-        <div><dt>Detected types</dt><dd>{Object.entries(report.types).map(([kind, count]) => `${count} ${TYPE_WORDS[kind] ?? kind}`).join(", ")}</dd></div>
-      </dl>
-      {report.operations.length > 0 && (
-        <>
-          <h4>Changes made for the standardized dataset</h4>
-          <ul>{report.operations.map((op) => <li key={op.code}>{op.message}</li>)}</ul>
-        </>
-      )}
-      {report.warnings.length > 0 && (
-        <>
-          <h4>Warnings</h4>
-          <ul className="fv-report__warnings">{report.warnings.map((w) => <li key={w}>{w}</li>)}</ul>
-        </>
-      )}
-      <p>The original file is kept unchanged; the viewer shows it as uploaded.</p>
+      <div className="fv-report__cards">
+        {cards.map((card, i) => (
+          <div key={card.label} className="fv-report__card" data-tone={card.tone} style={{ animationDelay: `${i * 60}ms` }}>
+            <span>{card.label}</span><strong>{card.value}</strong>
+          </div>
+        ))}
+      </div>
+      <div className="fv-report__types" aria-label="Detected column types">
+        {Object.entries(report.types).map(([kind, count]) => (
+          <span key={kind} className="fv-report__type"><strong>{count}</strong> {TYPE_WORDS[kind] ?? kind}</span>
+        ))}
+      </div>
+      <div className="fv-report__steps">
+        <div className="fv-report__step-card">
+          <h4>Preprocessing and standardization</h4>
+          {report.operations.length > 0 ? (
+            <ol>{report.operations.map((op) => <li key={op.code}>{op.message}</li>)}</ol>
+          ) : (
+            <p className="fv-report__none">No changes were needed: the file was already clean and consistent.</p>
+          )}
+        </div>
+        {report.warnings.length > 0 && (
+          <div className="fv-report__step-card" data-tone="warn">
+            <h4>Warnings</h4>
+            <ul className="fv-report__warnings">{report.warnings.map((w) => <li key={w}>{w}</li>)}</ul>
+          </div>
+        )}
+      </div>
+      <p>The original file is kept unchanged; the sheet below shows it as uploaded.</p>
     </section>
   );
 }
