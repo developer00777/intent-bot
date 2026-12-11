@@ -2,12 +2,11 @@
 
 import { ArrowRight, CircleAlert, CircleCheck, Lock, MailWarning } from "lucide-react";
 import { useEffect, useId, useState, type FormEvent } from "react";
-import { useSystemThemeMode } from "@openuidev/react-ui";
 
 import { SSO_ERRORS } from "@/components/auth-screen";
 import { clearLocalPreferences, fetchCurrentUser } from "@/lib/api";
 import { clearLoginMark, markLogin, track } from "@/lib/analytics";
-import { useLocalStorage } from "@/lib/use-browser";
+import { useLocalStorage, useSystemTheme } from "@/lib/use-browser";
 
 /**
  * Pages a person lands on from an emailed link or a failed sign-in:
@@ -18,7 +17,7 @@ import { useLocalStorage } from "@/lib/use-browser";
  */
 
 function Shell({ titleId, footer, children }: { titleId: string; footer: string; children: React.ReactNode }) {
-  const systemMode = useSystemThemeMode();
+  const systemMode = useSystemTheme();
   const [savedTheme] = useLocalStorage("queryable-chat-theme");
   const theme = savedTheme === "dark" || savedTheme === "light" ? savedTheme : systemMode;
   return (

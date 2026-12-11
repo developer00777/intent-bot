@@ -54,3 +54,20 @@ const noopSubscribe = () => () => {};
 export function useBrowserCheck(check: () => boolean): boolean {
   return useSyncExternalStore(noopSubscribe, check, () => false);
 }
+
+/**
+ * "dark" or "light" from the operating system, updated when it changes.
+ * The sign-in pages use this instead of the same hook in @openuidev/react-ui,
+ * which pulled the whole chat UI library (several MB) into their bundle.
+ */
+export function useSystemTheme(): "light" | "dark" {
+  return useSyncExternalStore(
+    (notify) => {
+      const query = window.matchMedia("(prefers-color-scheme: dark)");
+      query.addEventListener("change", notify);
+      return () => query.removeEventListener("change", notify);
+    },
+    () => (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"),
+    () => "light",
+  );
+}

@@ -67,5 +67,11 @@
     "@openuidev/lang-core": true,
     "sharp": true,
     "unrs-resolver": true
+  },
+  "overrides": {
+    "@ag-ui/core": "1.0.5",
+    "katex": "^0.19.1",
+    "ws": "^8.23.2",
+    "terser": "^5.51.4"
   }
 }

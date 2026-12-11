@@ -341,6 +341,7 @@ def dataset_lab(collection):
     ]
     return {
         "available": True,
+        "analytics": analytics_views(collection, ds.docs),
         "name": collection,
         "label": ds.label,
         "kpis": kpis,
@@ -351,3 +352,21 @@ def dataset_lab(collection):
         "spiral": _spiral(ds, measure),
         "swarm": _swarm(ds, measure, by_field),
     }
+
+
+def analytics_views(collection, docs):
+    """Ten-plus analytics for any dataset (backend.data_views), chosen for variety.
+
+    The lab shows these as animated tiles under the KPIs, so a freshly
+    uploaded file always opens on a full page, whatever its columns.
+    """
+
+    from backend import auto_insights, data_views
+
+    if not docs:
+        return []
+    columns = auto_insights.profile_columns(docs)
+    views = data_views.build(collection, docs, columns, auto_insights._metric(columns),
+                             auto_insights._label_column(columns))
+    views.sort(key=lambda v: -v["impact"])
+    return [{**view, "id": f"{view['kind']}-{index}"} for index, view in enumerate(data_views.pick(views))]

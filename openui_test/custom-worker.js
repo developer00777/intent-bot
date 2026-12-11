@@ -102,6 +102,41 @@ async function authProxy(request, env) {
   });
 }
 
+// Every other /api/* call goes straight to the FastAPI backend. It used to
+// pass through the Next.js server inside this Worker first (its /api rewrite),
+// which added about a second to every request and spent the free plan's CPU
+// allowance. The body is streamed both ways, so chat answers (SSE) and file
+// uploads work unchanged. The same-origin Origin rule above still applies.
+async function apiProxy(request, env) {
+  const url = new URL(request.url);
+  if (!url.pathname.startsWith("/api/")) return null;
+  const base = (String(env.BACKEND_URL ?? "").trim() || DEFAULT_BACKEND_URL).replace(/\/+$/, "");
+  // Decide on the Origin without copying the request: a copy takes over the
+  // body stream, and the original could then no longer be sent (502 on writes).
+  const headers = new Headers(request.headers);
+  if (headers.get("origin") === url.origin) headers.delete("origin");
+  headers.delete("host");
+  headers.set("x-forwarded-host", url.host);
+  headers.set("x-forwarded-proto", url.protocol.replace(":", ""));
+  const ip = request.headers.get("cf-connecting-ip");
+  if (ip) headers.set("x-forwarded-for", ip);
+  const hasBody = !["GET", "HEAD"].includes(request.method);
+  try {
+    return await fetch(`${base}${url.pathname}${url.search}`, {
+      method: request.method,
+      headers,
+      body: hasBody ? request.body : undefined,
+      redirect: "manual",
+    });
+  } catch (error) {
+    console.log(`api proxy failed for ${url.pathname}: ${error}`);
+    return Response.json(
+      { detail: { code: "backend_unreachable", message: "The server is not reachable right now. Try again in a moment." } },
+      { status: 502 },
+    );
+  }
+}
+
 const worker = {
   async fetch(request, env, ctx) {
     const auth = await authProxy(request, env);
@@ -112,6 +147,8 @@ const worker = {
       clientIp: request.headers.get("cf-connecting-ip"),
     });
     if (analytics) return analytics;
+    const api = await apiProxy(request, env);
+    if (api) return api;
     const page = await prebuiltPage(request, env);
     if (page) return page;
     return handler.fetch(dropOwnOrigin(request), env, ctx);

@@ -1,5 +1,6 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { useEffect, useMemo, useState } from "react";
 import { BarChart3, Database, FileBarChart, Globe, Globe2, LogOut, Moon, Sun } from "lucide-react";
 import {
@@ -19,20 +20,10 @@ import { openuiChatLibrary } from "@openuidev/react-ui/genui-lib";
 import { dataInsightsRenderer, geoMapRenderer, opportunitiesRenderer, visualAnalysisRenderer } from "@/components/analysis-renderers";
 import { reportRenderer } from "@/components/report-artifact";
 import { webResearchRenderer } from "@/components/research-card";
-import { InsightsHub } from "@/components/tools/insights-hub";
 import { QueryableAssistantMessage } from "@/components/assistant-message";
 import { renderSidebar, SettingsButton, TOOL_ROUTES } from "@/components/app-sidebar";
 import { artifactRenderers as queryRenderers } from "@/components/query-inspector";
 import { ChatFileDrop, Restricted } from "@/components/admin-only";
-import { AdminPage } from "@/components/tools/admin-page";
-import { AgentMapPage } from "@/components/tools/agent-map-page";
-import { IntegrationsPage } from "@/components/tools/integrations-page";
-import { AgentConnectionsPage } from "@/components/tools/agent-connections-page";
-import { AnalyticsLabPage } from "@/components/tools/analytics-lab-page";
-import { CatalogPage } from "@/components/tools/catalog-page";
-import { DataExplorerPage } from "@/components/tools/data-explorer-page";
-import { SearchPage } from "@/components/tools/search-page";
-import { SettingsPage } from "@/components/tools/settings-page";
 import { Backdrop } from "@/components/backdrop";
 import { VoiceDock } from "@/components/voice-dock";
 import { useLocalStorage } from "@/lib/use-browser";
@@ -43,6 +34,20 @@ import { artifactStorage } from "@/lib/artifact-storage";
 import { queryableDarkTheme, queryableLightTheme } from "@/lib/theme";
 import { LIST_EVENT } from "@/lib/project";
 import { BRAND_LOGOS, PROMPT_TEMPLATES, STARTERS } from "@/lib/starters";
+
+// Each tool page is its own download, fetched when it is first opened, so the
+// chat appears without waiting for the lab, admin console, maps and the rest.
+const pageLoading = () => <div className="qc-page-loading" role="status">Loading…</div>;
+const InsightsHub = dynamic(() => import("@/components/tools/insights-hub").then((m) => m.InsightsHub), { ssr: false, loading: pageLoading });
+const AdminPage = dynamic(() => import("@/components/tools/admin-page").then((m) => m.AdminPage), { ssr: false, loading: pageLoading });
+const AgentMapPage = dynamic(() => import("@/components/tools/agent-map-page").then((m) => m.AgentMapPage), { ssr: false, loading: pageLoading });
+const IntegrationsPage = dynamic(() => import("@/components/tools/integrations-page").then((m) => m.IntegrationsPage), { ssr: false, loading: pageLoading });
+const AgentConnectionsPage = dynamic(() => import("@/components/tools/agent-connections-page").then((m) => m.AgentConnectionsPage), { ssr: false, loading: pageLoading });
+const AnalyticsLabPage = dynamic(() => import("@/components/tools/analytics-lab-page").then((m) => m.AnalyticsLabPage), { ssr: false, loading: pageLoading });
+const CatalogPage = dynamic(() => import("@/components/tools/catalog-page").then((m) => m.CatalogPage), { ssr: false, loading: pageLoading });
+const DataExplorerPage = dynamic(() => import("@/components/tools/data-explorer-page").then((m) => m.DataExplorerPage), { ssr: false, loading: pageLoading });
+const SearchPage = dynamic(() => import("@/components/tools/search-page").then((m) => m.SearchPage), { ssr: false, loading: pageLoading });
+const SettingsPage = dynamic(() => import("@/components/tools/settings-page").then((m) => m.SettingsPage), { ssr: false, loading: pageLoading });
 
 const MODEL_STORAGE_KEY = "queryable-chat-model";
 

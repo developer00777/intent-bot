@@ -20,6 +20,7 @@ import {
   Waves,
 } from "lucide-react";
 
+import { AiBriefing } from "@/components/lab/ai-briefing";
 import { ChordView } from "@/components/lab/connections";
 import {
   CorrelationWeb,
@@ -47,6 +48,7 @@ import {
   type TopAccount,
   type WaffleRow,
 } from "@/components/lab/project";
+import { MiniChartView, type MiniChart } from "@/components/lab/mini-charts";
 import { CountUp, series, useReveal, type Kpi } from "@/components/lab/shared";
 import { AskButton, LoadState, ToolPage, useApi } from "@/components/tools/shared";
 import { useUsableProject } from "@/lib/project";
@@ -75,8 +77,24 @@ type ProjectLabData = {
   top: TopAccount[];
 };
 
+type Analytic = {
+  id: string;
+  kind: string;
+  category: string;
+  title: string;
+  finding: string;
+  numbers: { label: string; value: string }[];
+  why: string;
+  recommendation: string;
+  method: string;
+  columns: string[];
+  chart: MiniChart | null;
+  ask: string | null;
+};
+
 type DatasetLabData = {
   available: boolean;
+  analytics?: Analytic[];
   reason?: string;
   name: string;
   label: string;
@@ -160,12 +178,19 @@ function Summary({ text }: { text: string }) {
   );
 }
 
+const ALL = "__datasets__";
+
 export function AnalyticsLabPage() {
   const { projects, projectId } = useUsableProject();
   const [stored, setStored] = useLocalStorage("qc-lab-project");
-  const chosen = projects.find((p) => p.id === stored) ?? projects.find((p) => p.id === projectId) ?? projects[0] ?? null;
-  const switcher = projects.length > 0 ? (
+  // "All my datasets" is the default: uploads outside any project get their analytics too.
+  const chosen = stored === ALL ? null
+    : projects.find((p) => p.id === stored) ?? (stored ? null : projects.find((p) => p.id === projectId) ?? null);
+  const switcher = (
     <div className="plab-switch" role="tablist" aria-label="Project">
+      <button type="button" role="tab" aria-selected={!chosen} className={!chosen ? "is-active" : ""} onClick={() => setStored(ALL)}>
+        <Database size={12} /> All my datasets
+      </button>
       {projects.map((p) => (
         <button key={p.id} type="button" role="tab" aria-selected={chosen?.id === p.id} title={p.description}
                 className={chosen?.id === p.id ? "is-active" : ""} onClick={() => setStored(p.id)}>
@@ -173,18 +198,17 @@ export function AnalyticsLabPage() {
         </button>
       ))}
     </div>
-  ) : null;
+  );
   return (
     <div className="qc-lab">
       <ToolPage
         icon={<Orbit size={13} />}
         eyebrow="Analytics lab"
-        title={chosen ? chosen.name : "Analytics lab"}
-        description="Animated views of your projects, computed live from MongoDB. Hover any slice, petal, star or dot for the numbers behind it; missing values are shown as unknown, never filled in."
+        title={chosen ? chosen.name : "All my datasets"}
+        description="Animated analytics for every dataset you upload, computed live from the records. Hover any bar, slice, box or dot for the numbers behind it; missing values are shown as unknown, never filled in."
         actions={switcher}
       >
-        {!chosen && <p className="qc-muted">No project with data is available to you yet. Upload a dataset to see its views here.</p>}
-        {chosen && <ProjectLab key={chosen.id} projectId={chosen.id} name={chosen.name} />}
+        {chosen ? <ProjectLab key={chosen.id} projectId={chosen.id} name={chosen.name} /> : <AllDatasetsLab />}
       </ToolPage>
     </div>
   );
@@ -274,6 +298,45 @@ function ProjectLab({ projectId, name }: { projectId: string; name: string }) {
   );
 }
 
+function AllDatasetsLab() {
+  const { data, error, loading, reload } = useApi<{ datasets: { name: string; label: string; rows: number }[] }>("/api/explorer/datasets");
+  const [pick, setPick] = useLocalStorage("qc-lab-dataset");
+  const list = data?.datasets ?? [];
+  const collection = pick && list.some((d) => d.name === pick) ? pick : list[0]?.name ?? null;
+  if (!data) return <LoadState loading={loading} error={error} onRetry={reload} />;
+  if (!list.length) return <p className="qc-muted">No dataset is available to you yet. Upload a CSV or Excel file to see its analytics here.</p>;
+  return (
+    <>
+      <div className="lab-toolbar">
+        <select className="qc-select" value={collection ?? ""} onChange={(e) => setPick(e.target.value)} aria-label="Dataset">
+          {list.map((d) => <option key={d.name} value={d.name}>{d.label} ({d.rows.toLocaleString()} rows)</option>)}
+        </select>
+        <button type="button" className="qc-ghost-button" onClick={reload}><RefreshCw size={13} /> Refresh</button>
+      </div>
+      {collection && <DatasetLab key={collection} projectId="" collection={collection} />}
+    </>
+  );
+}
+
+function AnalyticTile({ item, index }: { item: Analytic; index: number }) {
+  const wide = item.chart?.type === "trend" || item.chart?.type === "heatmap" || item.chart?.type === "pareto";
+  return (
+    <LabTile id={`a-${item.id}`} wide={wide} icon={<span className="lab-num">{index + 1}</span>} title={item.title}
+             caption={item.finding} ask={item.ask ?? undefined}>
+      {(visible) => (
+        <>
+          <span className="lab-kind">{item.category}</span>
+          {item.chart && <MiniChartView chart={item.chart} visible={visible} />}
+          <dl className="lab-facts">
+            {item.numbers.map((n, i) => <div key={`${n.label}-${i}`}><dt>{n.label}</dt><dd>{n.value}</dd></div>)}
+          </dl>
+          <p className="lab-next"><Target size={13} /> {item.recommendation}</p>
+        </>
+      )}
+    </LabTile>
+  );
+}
+
 function DatasetLab({ projectId, collection }: { projectId: string; collection: string }) {
   const { data, error, loading, reload } = useApi<DatasetLabData>(
     `/api/analytics/dataset-lab?project=${encodeURIComponent(projectId)}&collection=${encodeURIComponent(collection)}`,
@@ -281,12 +344,23 @@ function DatasetLab({ projectId, collection }: { projectId: string; collection: 
   if (!data) return <LoadState loading={loading} error={error} onRetry={reload} />;
   if (!data.available) return <p className="qc-muted">{data.reason}</p>;
   const views = [data.sunburst, data.outcome, data.correlations, data.ridges, data.spiral, data.swarm].filter(Boolean).length;
+  const analytics = data.analytics ?? [];
   return (
     <>
       <section className="lab-kpis" aria-label={`${data.label} metrics`}>
         {data.kpis.map((kpi, i) => <KpiCard key={kpi.id} kpi={kpi} index={i} />)}
       </section>
-      {views === 0 && <p className="qc-muted">This dataset has no fields these views can use yet.</p>}
+      <AiBriefing collection={collection} project={projectId || undefined} view="lab" />
+      {analytics.length > 0 && (
+        <>
+          <h2 className="lab-section"><Sparkles size={15} /> {analytics.length} analytics, each a different kind</h2>
+          <div className="lab-grid">
+            {analytics.map((item, i) => <AnalyticTile key={item.id} item={item} index={i} />)}
+          </div>
+        </>
+      )}
+      {views > 0 && <h2 className="lab-section"><Orbit size={15} /> Signature views</h2>}
+      {views === 0 && analytics.length === 0 && <p className="qc-muted">This dataset has no fields these views can use yet.</p>}
       <div className="lab-grid">
         {data.sunburst && (
           <LabTile id="sunburst" icon={<PieChart size={15} />} title={`${data.sunburst.outer}${data.sunburst.inner ? ` → ${data.sunburst.inner}` : ""}`}

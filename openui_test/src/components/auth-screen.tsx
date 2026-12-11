@@ -3,11 +3,10 @@
 import { ArrowLeft, ArrowRight, Eye, EyeOff, Fingerprint, Lock, MailCheck, Moon, Sun } from "lucide-react";
 import { useEffect, useId, useState, type FormEvent } from "react";
 import { useSearchParams } from "next/navigation";
-import { useSystemThemeMode } from "@openuidev/react-ui";
 
 import { clearLocalPreferences, errorMessage, fetchAuthOptions } from "@/lib/api";
 import { markLogin, track } from "@/lib/analytics";
-import { useLocalStorage } from "@/lib/use-browser";
+import { useLocalStorage, useSystemTheme } from "@/lib/use-browser";
 
 /**
  * Sign-in, sign-up and "forgot password" (Better Auth, see auth-service/).
@@ -188,7 +187,7 @@ function postJson(url: string, body: unknown) {
 export function AuthScreen({ initialMode }: { initialMode: AuthMode }) {
   const params = useSearchParams();
   const ids = useId();
-  const systemMode = useSystemThemeMode();
+  const systemMode = useSystemTheme();
   const [savedTheme, setSavedTheme] = useLocalStorage("queryable-chat-theme");
   const theme = savedTheme === "dark" || savedTheme === "light" ? savedTheme : systemMode;
 
