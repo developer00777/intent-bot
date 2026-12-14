@@ -187,6 +187,10 @@ For production keep `SELF_SIGNUP=false` unless you want open registration, set u
 
 The free Render service sleeps after ~15 minutes idle; the first request afterwards takes 30–60 s.
 
+**Book a meeting (Zoom Scheduler):** set `NEXT_PUBLIC_ZOOM_SCHEDULER_URL` to your Zoom Scheduler booking link (for example `https://scheduler.zoom.us/your-name`) as a build variable, or in `openui_test/.env.production` for a deploy from your machine. The sidebar then shows **Book a meeting**, which opens the link in a new tab. It is read at build time and only `https://` zoom.us links are accepted; without it the button stays hidden.
+
+**"The AI service has run out of credits":** general questions use OpenRouter. When the account has no credits left, OpenRouter answers 402 and the chat says so; add credits at openrouter.ai/settings/credits. Data questions keep working.
+
 ---
 
 ## Sample datasets

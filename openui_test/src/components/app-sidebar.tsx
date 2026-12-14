@@ -3,8 +3,10 @@
 import { useEffect } from "react";
 import { AgentInterface, useNav } from "@openuidev/react-ui";
 import {
+  CalendarClock,
   ChevronDown,
   Database,
+  ExternalLink,
   Lightbulb,
   LogOut,
   Moon,
@@ -20,6 +22,7 @@ import {
 } from "lucide-react";
 
 import { can, logout, ROLE_LABELS, roleLabel, type SessionUser } from "@/lib/api";
+import { zoomSchedulerUrl } from "@/lib/scheduler";
 import { useLocalStorage } from "@/lib/use-browser";
 
 /** Tool pages, each rendered by an <AgentInterface.Route> in cloud-chat.tsx.
@@ -132,8 +135,27 @@ function SearchShortcut() {
   return null;
 }
 
+/** Opens the Zoom Scheduler booking page in a new tab (lib/scheduler.ts). */
+function BookMeetingItem() {
+  const url = zoomSchedulerUrl();
+  if (!url) return null;
+  return (
+    <AgentInterface.SidebarItem
+      icon={<CalendarClock size={16} />}
+      trailing={<ExternalLink size={13} aria-hidden="true" />}
+      aria-label="Book a meeting (opens Zoom Scheduler in a new tab)"
+      onClick={(event) => {
+        event.stopPropagation();
+        window.open(url, "_blank", "noopener,noreferrer");
+      }}
+    >
+      Book a meeting
+    </AgentInterface.SidebarItem>
+  );
+}
+
 /**
- * Sidebar: brand header, New chat + Search + Prompt library, Data, Analytics,
+ * Sidebar: brand header, New chat + Search + Book a meeting, Data, Analytics,
  * Artifacts, the Admin section (administrators; managers see the console only), recent
  * conversations, and the signed-in user at the bottom.
  * Built from OpenUI's own sidebar parts, so collapse, mobile drawer and
@@ -163,6 +185,7 @@ export function renderSidebar({
           >
             Search chats
           </AgentInterface.SidebarItem>
+          <BookMeetingItem />
         </div>
       </div>
 

@@ -155,6 +155,35 @@ def _contextual_question(question, history):
     return f"{question}\n\n(Earlier questions in this conversation, for context only: {context})"
 
 
+
+def provider_problem(error: str) -> tuple[str, str]:
+    """Title and explanation for a failed answer-generator call, by cause."""
+
+    text = error or ""
+    if " 402" in text or "Insufficient credits" in text:
+        return (
+            "The AI service has run out of credits",
+            "General questions are paused until an administrator adds credits to the "
+            "OpenRouter account (openrouter.ai/settings/credits). Data questions still work.",
+        )
+    if " 401" in text or " 403" in text:
+        return (
+            "The language model is unavailable",
+            "The AI provider refused the API key. An administrator should check "
+            "OPENROUTER_API_KEY. Data questions still work.",
+        )
+    if "not configured" in text or "No OpenUI generation provider" in text:
+        return (
+            "The language model is unavailable",
+            "No AI provider is configured. An administrator should set OPENROUTER_API_KEY. "
+            "Data questions still work.",
+        )
+    return (
+        "The language model is unavailable",
+        "The AI service could not be reached. Please try again in a moment. "
+        "Data questions still work.",
+    )
+
 class ChatRun:
     def __init__(self, user, thread_id, messages, model=None, project=None, scope=None):
         """``scope``: the collections this user may read for this chat (see
@@ -709,14 +738,8 @@ class ChatRun:
         if self.ui_problem == "unavailable":
             self.trace.fallback_used = True
             self.trace.status = "provider_unavailable"
-            yield self.text(
-                "\n" + fallback_message_ui(
-                    "The language model is unavailable",
-                    "General questions need the configured LLM provider. Data questions "
-                    "still work when MongoDB is running. Check OPENROUTER_API_KEY.",
-                    "warning",
-                )
-            )
+            title, detail = provider_problem(self.ui_error)
+            yield self.text("\n" + fallback_message_ui(title, detail, "warning"))
         elif self.ui_problem and not self.ui_has_root:
             self.trace.fallback_used = True
             if self.ui_prose:
@@ -828,6 +851,7 @@ class ChatRun:
         """
 
         self.ui_problem, self.ui_has_root, self.ui_prose = None, False, []
+        self.ui_error = ""
         sanitizer = LineSanitizer()
         try:
             async for chunk in stream_openui(messages, self.model, stage):
@@ -836,6 +860,7 @@ class ChatRun:
         except OpenUIUnavailable as error:
             logger.warning("OpenUI generation unavailable: %s", error)
             self.ui_problem = "unavailable"
+            self.ui_error = str(error)
             return
 
         self.ui_has_root, self.ui_prose = sanitizer.has_root, sanitizer.prose

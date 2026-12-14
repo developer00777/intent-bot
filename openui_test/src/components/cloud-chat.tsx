@@ -2,7 +2,7 @@
 
 import dynamic from "next/dynamic";
 import { useEffect, useMemo, useState } from "react";
-import { BarChart3, Database, FileBarChart, Globe, Globe2, LogOut, Moon, Sun } from "lucide-react";
+import { BarChart3, Database, FileBarChart, Globe, LogOut, Moon, Sun } from "lucide-react";
 import {
   AgentInterface,
   agUIAdapter,
@@ -55,13 +55,12 @@ const MODEL_STORAGE_KEY = "queryable-chat-model";
 const artifactRenderers = [reportRenderer, ...queryRenderers, geoMapRenderer, visualAnalysisRenderer, dataInsightsRenderer, opportunitiesRenderer, webResearchRenderer];
 // Sidebar "Artifacts" library: each category is one nav item and one section
 // of the per-conversation workspace rail. Types match the renderers above and
-// backend/artifacts.py TOOL_TYPES.
+// backend/artifacts.py TOOL_TYPES. Maps and queries have no category on purpose:
+// they still show inside the answer, just not as sidebar items.
 const artifactCategories: ArtifactCategory[] = [
   { name: "Reports", filter: { type: ["qc_report"] }, icon: <FileBarChart size={16} /> },
   { name: "Charts & insights", filter: { type: ["qc_visual_analysis", "qc_data_insights"] }, icon: <BarChart3 size={16} /> },
-  { name: "Maps", filter: { type: ["qc_geo_map"] }, icon: <Globe2 size={16} /> },
   { name: "Web research", filter: { type: ["qc_web_research"] }, icon: <Globe size={16} /> },
-  { name: "Queries", filter: { type: ["qc_mongodb_query"] }, icon: <Database size={16} /> },
 ];
 const labels = { defaultCategory: "Artifacts", workspaceToggle: "Artifacts in this chat" };
 // Answers with a thumbs up / down bar (see assistant-message.tsx).

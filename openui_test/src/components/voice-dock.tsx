@@ -2,7 +2,7 @@
 
 import { useThread } from "@openuidev/react-ui";
 import { Headphones, Mic, MicOff, Send, Square, Volume2, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 
 import { useBrowserCheck, useLocalStorage } from "@/lib/use-browser";
 import {
@@ -15,6 +15,61 @@ import {
 const AUTO_READ_KEY = "queryable-voice-autoread";
 
 type Status = "idle" | "listening" | "review" | "error";
+
+const COMPOSER = ".openui-agent-thread-composer__input-wrapper";
+const GAP_ABOVE_COMPOSER = 12;
+
+/**
+ * Keeps the fixed voice buttons just above the chat composer. The composer
+ * grows while a long question is typed (up to 200px of text), so a fixed
+ * offset let the buttons cover the text and the send button. Without a
+ * visible composer (welcome screen, tool pages) the CSS position applies.
+ */
+function useDockAboveComposer(ref: RefObject<HTMLDivElement | null>) {
+  useEffect(() => {
+    const dock = ref.current;
+    if (!dock) return;
+    let composer: Element | null = null;
+    let frame = 0;
+
+    const place = () => {
+      if (composer && !composer.isConnected) {
+        resize.unobserve(composer);
+        composer = null;
+      }
+      if (!composer) {
+        composer = document.querySelector(COMPOSER);
+        if (composer) resize.observe(composer);
+      }
+      const rect = composer?.getBoundingClientRect();
+      if (!rect || rect.height === 0) {
+        dock.style.removeProperty("bottom");
+        return;
+      }
+      dock.style.bottom = `${Math.max(16, window.innerHeight - rect.top + GAP_ABOVE_COMPOSER)}px`;
+    };
+    const schedule = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(place);
+    };
+    const resize = new ResizeObserver(schedule);
+    // Only look again when the composer appeared or went away (new chat,
+    // opening a thread); its size changes come from the ResizeObserver.
+    const mutations = new MutationObserver(() => {
+      if (!composer || !composer.isConnected) schedule();
+    });
+    mutations.observe(document.body, { childList: true, subtree: true });
+    window.addEventListener("resize", schedule);
+    place();
+
+    return () => {
+      cancelAnimationFrame(frame);
+      resize.disconnect();
+      mutations.disconnect();
+      window.removeEventListener("resize", schedule);
+    };
+  }, [ref]);
+}
 
 /**
  * Voice controls for the OpenUI chat. Rendered inside <AgentInterface>, so
@@ -41,6 +96,8 @@ export function VoiceDock() {
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const wasRunning = useRef(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const dockRef = useRef<HTMLDivElement>(null);
+  useDockAboveComposer(dockRef);
 
   useEffect(() => {
     return () => {
@@ -176,7 +233,7 @@ export function VoiceDock() {
   const panelOpen = status !== "idle";
 
   return (
-    <div className="voice-dock" aria-label="Voice controls">
+    <div ref={dockRef} className="voice-dock" aria-label="Voice controls">
       {panelOpen && (
         <div className="voice-panel" role="dialog" aria-label="Voice question">
           <div className="voice-panel__header">
