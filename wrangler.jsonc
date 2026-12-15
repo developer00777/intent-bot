@@ -6,7 +6,7 @@
 // Cloudflare build variable to point at your Render backend.
 {
   "$schema": "openui_test/node_modules/wrangler/config-schema.json",
-  "name": "data-intent-bot",
+  "name": "intent-bot",
   "main": "openui_test/custom-worker.js",
   // Needed to stay under the 3 MiB (gzip) Worker size limit on the free plan.
   "minify": true,
