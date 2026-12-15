@@ -3,7 +3,7 @@
 // /api/* rewrite at build time, so set it before `npm run cf:deploy`.
 {
   "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "data-intent-bot",
+  "name": "intent-bot",
   "main": "custom-worker.js",
   // Needed to stay under the 3 MiB (gzip) Worker size limit on the free plan.
   "minify": true,
@@ -16,7 +16,7 @@
   "services": [
     {
       "binding": "WORKER_SELF_REFERENCE",
-      "service": "data-intent-bot"
+      "service": "intent-bot"
     }
   ],
   // Every 10 minutes: ping the Render backend so it never goes to sleep

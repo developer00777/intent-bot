@@ -22,7 +22,7 @@
   "services": [
     {
       "binding": "WORKER_SELF_REFERENCE",
-      "service": "data-intent-bot"
+      "service": "intent-bot"
     }
   ],
   // Every 10 minutes: ping the Render backend so it never goes to sleep

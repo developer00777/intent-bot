@@ -6,6 +6,7 @@ import {
   CalendarClock,
   ChevronDown,
   Database,
+  ExternalLink,
   Lightbulb,
   LogOut,
   Moon,
@@ -22,6 +23,7 @@ import {
 
 import { ZoomMeetingsDialog } from "@/components/zoom-meetings";
 import { can, logout, ROLE_LABELS, roleLabel, type SessionUser } from "@/lib/api";
+import { zoomSchedulerUrl } from "@/lib/scheduler";
 import { useLocalStorage } from "@/lib/use-browser";
 
 /** Tool pages, each rendered by an <AgentInterface.Route> in cloud-chat.tsx.
