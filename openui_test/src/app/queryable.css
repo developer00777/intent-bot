@@ -912,3 +912,35 @@
   opacity: 0.5;
   cursor: not-allowed;
 }
+
+/* "Book a Zoom call with us": help link in the chat (start page + composer dock). */
+.zoom-help-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 18px;
+  padding: 7px 14px;
+  border: 1px solid var(--qc-line-strong);
+  border-radius: 999px;
+  background: var(--qc-panel);
+  color: var(--qc-ink-soft, var(--qc-ink));
+  font-size: 13px;
+  text-decoration: none;
+  transition: border-color 160ms ease, color 160ms ease;
+}
+.zoom-help-link strong { color: var(--qc-accent); font-weight: 600; }
+.zoom-help-link:hover { border-color: var(--qc-accent); }
+.voice-fab.zoom-help-fab {
+  display: inline-flex;
+  width: auto;
+  gap: 6px;
+  padding: 0 14px;
+  font-size: 13px;
+  font-weight: 600;
+  text-decoration: none;
+  color: var(--qc-accent);
+}
+@media (max-width: 640px) {
+  .voice-fab.zoom-help-fab span { display: none; }
+  .voice-fab.zoom-help-fab { width: 44px; padding: 0; justify-content: center; }
+}

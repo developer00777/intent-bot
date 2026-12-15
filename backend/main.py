@@ -109,6 +109,16 @@ def startup():
         target=validate_openui, args=("root = Card([])",), daemon=True
     ).start()
 
+    # Datasets imported before blank header cells were named (fields "column_2",
+    # "column_3"...): read their kept original again, in the background.
+    def _repair_headers():
+        try:
+            data_catalog.repair_generic_columns()
+        except Exception as error:  # noqa: BLE001 - never blocks the start-up
+            logger.warning("Header repair skipped: %s", error)
+
+    threading.Thread(target=_repair_headers, daemon=True).start()
+
     missing = [
         name for name, value in (
             ("OPENROUTER_API_KEY", settings.openrouter_api_key),

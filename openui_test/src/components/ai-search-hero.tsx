@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useThread, type PromptTemplate } from "@openuidev/react-ui";
 import { ArrowUp, Database, Layers, Mic, MicOff, Search, ShieldCheck, Square, X } from "lucide-react";
 
+import { ZoomHelpLink } from "@/components/zoom-help-link";
 import { authFetch } from "@/lib/api";
 import { getSpeechRecognition, type SpeechRecognitionLike } from "@/lib/speech";
 import { useBrowserCheck } from "@/lib/use-browser";
@@ -202,6 +203,7 @@ export function AiSearchHero({ name, starters, templates }: {
           ))}
         </ul>
       )}
+      <ZoomHelpLink />
     </section>
   );
 }

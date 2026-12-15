@@ -845,9 +845,104 @@ def _extract_table(raw):
 
     grid = [[row[i] if i < len(row) else "" for i in range(width)] for row in body]
     original = [str(header[i]) if i < len(header) else "" for i in range(width)]
+    original, consumed = header_names(original, grid)
+    grid = grid[consumed:]
+    if not grid:
+        raise _bad("bad_file", "The file needs a header row and at least one data row.")
     return {"header": original, "grid": grid, "sheets": raw["sheets"], "sheet": raw["sheet"],
             "delimiter": raw.get("delimiter"), "title_rows": titles, "blank_rows": blank,
-            "row_numbers": numbers[1:], "header_row": numbers[0], "row_kind": raw.get("row_kind") or "row"}
+            "row_numbers": numbers[1 + consumed:], "header_row": numbers[consumed],
+            "row_kind": raw.get("row_kind") or "row"}
+
+
+_NUMBER_CELL = re.compile(r"[-+]?[$€£₹]?\s?[\d,]+(\.\d+)?\s?%?")
+GENERIC_COLUMN = re.compile(r"^column_\d+$")
+
+
+def header_names(header, grid):
+    """Real names for header cells left blank, so no field ends up called ``column_2``.
+
+    Two layouts are common in exported spreadsheets:
+
+    * a two-row header: a group label merged across columns ("Technologies")
+      with the real names in the row below ("Salesforce", "HubSpot", ...).
+      The second row is taken as the names when it fills every blank header
+      cell with text that is not a number and does not occur again further
+      down its column (it is a label, not a value). Returns 1 row consumed.
+    * a label spanning several value columns ("Technologies", "", "") with no
+      second row: the blank cells continue the label ("Technologies 2", ...).
+    """
+
+    blanks = [i for i, name in enumerate(header) if not str(name).strip()]
+    if not blanks or not grid:
+        return header, 0
+    sub = grid[0]
+    below = grid[1:200]
+    if below and all(
+        sub[i].strip() and not _NUMBER_CELL.fullmatch(sub[i].strip())
+        and all(row[i] != sub[i] for row in below)
+        for i in blanks
+    ):
+        names = []
+        for i, name in enumerate(header):
+            group_start = bool(name.strip()) and i + 1 < len(header) and not header[i + 1].strip()
+            if not name.strip() or (group_start and sub[i].strip()):
+                names.append(sub[i].strip())
+            else:
+                names.append(name)
+        return names, 1
+    names, last, count = [], None, 0
+    for name in header:
+        if name.strip():
+            last, count = name.strip(), 1
+            names.append(name)
+        elif last:
+            count += 1
+            names.append(f"{last} {count}")
+        else:
+            names.append(name)
+    return names, 0
+
+
+def needs_header_repair(doc):
+    """True for a stored dataset with fields still named ``column_N`` from a blank header."""
+
+    return any(GENERIC_COLUMN.match(c.get("name") or "") and (c.get("original") or c.get("name")) in ("", c.get("name"))
+               for c in doc.get("columns") or [])
+
+
+def repair_generic_columns(limit=50):
+    """Import again, from the kept original file, every dataset whose fields are
+    named ``column_N`` because the file's header cells were blank, so charts and
+    insights show the real names (technologies, products...). Same name, label,
+    sharing and project; done only when the new reading actually names the
+    columns. Safe to run at every start: repaired datasets are skipped."""
+
+    repaired = []
+    for doc in list(datasets.find({"columns.name": GENERIC_COLUMN, "original_file_id": {"$ne": None},
+                                   "temporary": {"$ne": True}}).limit(limit)):
+        if not needs_header_repair(doc):
+            continue
+        name = doc["name"]
+        try:
+            if versions.count_documents({"name": name, "mode": "append"}):
+                continue  # rows from several files: re-reading one original would lose the others
+            content = data_pipeline.read_original(doc["original_file_id"])
+            if not content:
+                continue
+            parsed = _standardize(_extract_table(_read_file(doc.get("filename") or "", content, doc.get("sheet"))))
+            if any(GENERIC_COLUMN.match(c["name"]) for c in parsed["columns"]):
+                continue
+            actor = {"username": doc.get("uploaded_by") or "system", "role": "manager"}
+            import_file(doc.get("filename") or f"{name}.xlsx", content, actor, name=name, label=doc.get("label"),
+                        description=doc.get("description") or "", sheet=doc.get("sheet"), mode="replace",
+                        visibility=doc.get("visibility"), allow_duplicate=True)
+            repaired.append(name)
+        except Exception:  # noqa: BLE001 - one dataset must not stop the others or the start-up
+            logger.warning("header repair for %s failed", name, exc_info=True)
+    if repaired:
+        logger.info("named the blank-header columns of %s", ", ".join(repaired))
+    return repaired
 
 
 def _standardize(table):

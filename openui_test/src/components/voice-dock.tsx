@@ -4,6 +4,7 @@ import { useThread } from "@openuidev/react-ui";
 import { Headphones, Mic, MicOff, Send, Square, Volume2, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 
+import { ZoomHelpLink } from "@/components/zoom-help-link";
 import { useBrowserCheck, useLocalStorage } from "@/lib/use-browser";
 import {
   getSpeechRecognition,
@@ -298,6 +299,7 @@ export function VoiceDock() {
       )}
 
       <div className="voice-dock__buttons">
+        <ZoomHelpLink variant="fab" />
         {supported.output && (
           <>
             <button

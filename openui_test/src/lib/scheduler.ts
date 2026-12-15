@@ -1,11 +1,11 @@
 /**
- * Zoom Scheduler booking page, shown in the sidebar's Meetings panel.
+ * Zoom Scheduler booking page, linked from the chat ("Book a Zoom call with us").
  *
  * Shown only when a booking page is configured: NEXT_PUBLIC_ZOOM_SCHEDULER_URL
  * at build time, or ZOOM_SCHEDULER_URL on the API ("off" hides it). Anything that is not an https zoom.us address is ignored. The page
  * opens in a new tab, so the site's Content-Security-Policy needs no change.
  */
-export const DEFAULT_ZOOM_SCHEDULER_URL = "";
+export const DEFAULT_ZOOM_SCHEDULER_URL = "https://scheduler.zoom.us/veeresh-shetkar";
 
 export function zoomSchedulerUrl(raw = process.env.NEXT_PUBLIC_ZOOM_SCHEDULER_URL || DEFAULT_ZOOM_SCHEDULER_URL): string | null {
   const value = raw.trim();
