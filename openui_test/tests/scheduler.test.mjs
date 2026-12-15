@@ -5,9 +5,9 @@ import { describe, it } from "node:test";
 import { DEFAULT_ZOOM_SCHEDULER_URL, zoomSchedulerUrl } from "../src/lib/scheduler.ts";
 
 describe("zoomSchedulerUrl", () => {
-  it("shows no booking page unless one is configured", () => {
-    assert.equal(DEFAULT_ZOOM_SCHEDULER_URL, "");
-    assert.equal(zoomSchedulerUrl(DEFAULT_ZOOM_SCHEDULER_URL), null);
+  it("links the team's booking page by default; empty shows none", () => {
+    assert.equal(zoomSchedulerUrl(DEFAULT_ZOOM_SCHEDULER_URL), DEFAULT_ZOOM_SCHEDULER_URL);
+    assert.equal(zoomSchedulerUrl(""), null);
   });
   it("accepts only https zoom.us addresses, and 'off' hides it", () => {
     assert.equal(zoomSchedulerUrl("https://scheduler.zoom.us/other"), "https://scheduler.zoom.us/other");
