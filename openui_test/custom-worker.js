@@ -14,6 +14,10 @@ export { DOQueueHandler, DOShardedTagCache, BucketCachePurge } from "./.open-nex
 
 const DEFAULT_BACKEND_URL = "https://intentbot-api.onrender.com";
 const DEFAULT_AUTH_URL = "https://intentbot-auth.onrender.com";
+// The address the sign-in service trusts (its FRONTEND_URL). The sign-in
+// service is shared with that site, so this Worker's own sign-in requests are
+// sent with that Origin; set AUTH_TRUSTED_ORIGIN when it changes.
+const DEFAULT_AUTH_TRUSTED_ORIGIN = "https://data-intent-bot.veeresh-s.workers.dev";
 
 // The backend blocks browser writes whose Origin is not its FRONTEND_URL
 // (CSRF protection). This site can be reached on more than one address
@@ -93,6 +97,16 @@ async function authProxy(request, env) {
   const base = (String(env.AUTH_URL ?? "").trim() || DEFAULT_AUTH_URL).replace(/\/+$/, "");
   const headers = new Headers(request.headers);
   headers.delete("host");
+  // Better Auth refuses an Origin other than its FRONTEND_URL ("Invalid origin").
+  // A request from this Worker's own pages is first-party: present it with the
+  // trusted address. Requests from any other site keep their Origin and are
+  // still refused.
+  const trusted = (String(env.AUTH_TRUSTED_ORIGIN ?? "").trim() || DEFAULT_AUTH_TRUSTED_ORIGIN).replace(/\/+$/, "");
+  if (headers.get("origin") === url.origin && trusted !== url.origin) {
+    headers.set("origin", trusted);
+    const referer = headers.get("referer");
+    if (referer && referer.startsWith(`${url.origin}/`)) headers.set("referer", trusted + referer.slice(url.origin.length));
+  }
   const ip = request.headers.get("cf-connecting-ip");
   if (ip) headers.set("x-forwarded-for", ip);
   const hasBody = !["GET", "HEAD"].includes(request.method);
