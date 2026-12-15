@@ -176,7 +176,16 @@ def _bad(code, message, status=400):
 def snake(text, fallback):
     """'Annual Revenue ($)' -> 'annual_revenue'. Field names the query agent can use."""
 
-    value = re.sub(r"[^0-9a-zA-Z]+", "_", str(text or "").strip()).strip("_").lower()
+    raw = str(text or "").strip()
+    # "#Company", "# of contacts": a count, named "companies", "contacts".
+    counted = re.match(r"^#\s*(?:of\b)?\s*(.+)$", raw, flags=re.IGNORECASE)
+    if counted and counted.group(1).strip():
+        noun = counted.group(1).strip()
+        # A plain plural ("companies", "contacts"): never read as a company *name* field.
+        if re.fullmatch(r"[A-Za-z ]+", noun) and not noun.lower().endswith("s"):
+            noun = noun[:-1] + "ies" if re.search(r"[^aeiou]y$", noun, re.I) else noun + "s"
+        raw = noun
+    value = re.sub(r"[^0-9a-zA-Z]+", "_", raw).strip("_").lower()
     if not value:
         value = fallback
     if value[0].isdigit():
@@ -845,6 +854,7 @@ def _extract_table(raw):
 
     grid = [[row[i] if i < len(row) else "" for i in range(width)] for row in body]
     original = [str(header[i]) if i < len(header) else "" for i in range(width)]
+    original, grid = drop_stray_columns(original, grid)
     original, consumed = header_names(original, grid)
     grid = grid[consumed:]
     if not grid:
@@ -857,6 +867,22 @@ def _extract_table(raw):
 
 _NUMBER_CELL = re.compile(r"[-+]?[$€£₹]?\s?[\d,]+(\.\d+)?\s?%?")
 GENERIC_COLUMN = re.compile(r"^column_\d+$")
+
+
+STRAY_FILL = 0.02
+
+
+def drop_stray_columns(header, grid):
+    """Leave out columns with no header and almost no values: notes or ticks
+    typed beside the table ("d", "done"), or an empty margin column. They are
+    not data, and would otherwise show up as fields named ``column_7``."""
+
+    rows = len(grid) or 1
+    keep = [i for i, name in enumerate(header)
+            if str(name).strip() or sum(1 for row in grid if row[i] != "") > max(3, STRAY_FILL * rows)]
+    if len(keep) == len(header):
+        return header, grid
+    return [header[i] for i in keep], [[row[i] for i in keep] for row in grid]
 
 
 def header_names(header, grid):
@@ -907,7 +933,9 @@ def header_names(header, grid):
 def needs_header_repair(doc):
     """True for a stored dataset with fields still named ``column_N`` from a blank header."""
 
-    return any(GENERIC_COLUMN.match(c.get("name") or "") and (c.get("original") or c.get("name")) in ("", c.get("name"))
+    return any((GENERIC_COLUMN.match(c.get("name") or "") and (c.get("original") or c.get("name")) in ("", c.get("name")))
+               or (str(c.get("original") or "").strip().startswith("#")
+                   and snake(c["original"], c.get("name") or "x") != c.get("name"))
                for c in doc.get("columns") or [])
 
 
@@ -919,8 +947,8 @@ def repair_generic_columns(limit=50):
     columns. Safe to run at every start: repaired datasets are skipped."""
 
     repaired = []
-    for doc in list(datasets.find({"columns.name": GENERIC_COLUMN, "original_file_id": {"$ne": None},
-                                   "temporary": {"$ne": True}}).limit(limit)):
+    for doc in list(datasets.find({"$or": [{"columns.name": GENERIC_COLUMN}, {"columns.original": re.compile(r"^\s*#")}],
+                                   "original_file_id": {"$ne": None}, "temporary": {"$ne": True}}).limit(limit)):
         if not needs_header_repair(doc):
             continue
         name = doc["name"]
@@ -931,8 +959,8 @@ def repair_generic_columns(limit=50):
             if not content:
                 continue
             parsed = _standardize(_extract_table(_read_file(doc.get("filename") or "", content, doc.get("sheet"))))
-            if any(GENERIC_COLUMN.match(c["name"]) for c in parsed["columns"]):
-                continue
+            if [c["name"] for c in parsed["columns"]] == [c.get("name") for c in doc.get("columns") or []]:
+                continue  # reading it again would change nothing
             actor = {"username": doc.get("uploaded_by") or "system", "role": "manager"}
             import_file(doc.get("filename") or f"{name}.xlsx", content, actor, name=name, label=doc.get("label"),
                         description=doc.get("description") or "", sheet=doc.get("sheet"), mode="replace",
