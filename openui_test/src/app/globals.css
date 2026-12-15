@@ -610,3 +610,17 @@ body {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Under the start-page chat box: the suggestion chips and the starter list are
+   two "layers" the library puts in the same grid cell, so both could show at
+   once on top of each other. Stack them instead, drop the hidden one from the
+   layout, and let long suggestions wrap instead of running into each other. */
+.qc-app .openui-agent-welcome-screen__starters-layers { display: flex; flex-direction: column; gap: 16px; overflow: visible; }
+.qc-app .openui-agent-welcome-screen__starters-layer { grid-area: auto; }
+.qc-app .openui-agent-welcome-screen__starters-layer[data-hidden] { display: none; }
+.qc-app .openui-agent-welcome-screen__chip-row { justify-content: center; margin: 0 auto; }
+.qc-app .openui-agent-prefill-chip { max-width: 100%; }
+.qc-app .openui-agent-prefill-chip__label,
+.qc-app .openui-agent-conversation-starter-item-short__text { white-space: normal; text-align: left; overflow-wrap: anywhere; }
+.qc-app .openui-agent-welcome-screen__desktop-starters .openui-agent-conversation-starter--short { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; max-height: none; }
+.qc-app .openui-agent-conversation-starter-item-short { max-width: 100%; flex: 0 1 auto; }
