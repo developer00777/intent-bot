@@ -665,3 +665,25 @@
   .qc-app .openui-agent-welcome-screen__title::before { font-size: 11px; }
   .qc-app .openui-agent-welcome-screen__title::after { inset: -40px -20px; }
 }
+
+/* Notes on a result: summary-only data, sample not possible */
+.qr-note { display: flex; align-items: flex-start; gap: 6px; margin: 0; padding: 8px 12px; border: 1px solid var(--qc-line); border-radius: 10px; background: var(--qc-panel-raised); font-size: 13px; }
+
+/* In-chat meeting booking (booking-card.tsx) */
+.bk-card { display: grid; gap: 10px; padding: 14px 16px; border: 1px solid var(--qc-line); border-radius: 14px; background: var(--qc-panel); max-width: 640px; font-size: 13.5px; }
+.bk-card h4 { display: flex; align-items: center; gap: 6px; margin: 0; font-size: 14.5px; }
+.bk-card p { margin: 0; }
+.bk-muted { color: var(--qc-ink-3); font-size: 12.5px; }
+.bk-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.bk-chip { display: inline-flex; align-items: center; gap: 4px; padding: 5px 10px; border: 1px solid var(--qc-line-strong); border-radius: 999px; background: transparent; color: inherit; font: inherit; font-size: 12.5px; cursor: pointer; }
+.bk-chip[aria-pressed="true"] { border-color: var(--qc-accent); background: color-mix(in srgb, var(--qc-accent) 14%, transparent); }
+.bk-form { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 12px; align-items: end; }
+.bk-form label { display: grid; gap: 4px; font-size: 12.5px; }
+.bk-form input { padding: 7px 9px; border: 1px solid var(--qc-line-strong); border-radius: 8px; background: var(--qc-panel-raised); color: inherit; font: inherit; }
+.bk-wide { grid-column: 1 / -1; }
+.bk-review { display: grid; gap: 6px; padding: 10px 12px; border-radius: 10px; background: var(--qc-panel-raised); }
+.bk-join { display: inline-flex; align-items: center; gap: 6px; color: var(--qc-accent); }
+.bk-error { color: var(--qc-critical, #c0392b); }
+.bk-spin { animation: bk-spin 1s linear infinite; vertical-align: middle; }
+@keyframes bk-spin { to { transform: rotate(360deg); } }
+@media (max-width: 560px) { .bk-form { grid-template-columns: 1fr; } }

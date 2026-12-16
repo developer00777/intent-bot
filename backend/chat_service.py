@@ -15,6 +15,7 @@ tool calls so the OpenUI interface shows them in its tool timeline.
 
 import asyncio
 import json
+import re
 import time
 import uuid
 
@@ -163,6 +164,65 @@ def _safe_summary(build, *args):
     except Exception:  # noqa: BLE001
         logger.warning("result summary failed", exc_info=True)
         return []
+
+
+# "Which companies use X?" asks for individual names; "which X has the most companies?" does not.
+_NAME_REQUEST = re.compile(r"\b(which|what|list|name|names|show|who|give)\b[^?]*?\b(compan(?:y|ies)|accounts?|"
+                           r"organi[sz]ations?|businesses|firms|people|persons|contacts|customers)\b", re.I)
+_AGGREGATE_WORDS = re.compile(r"\b(how many|number of|count|most|least|top|highest|lowest|largest|biggest|"
+                              r"smallest|share|percent(?:age)?|total|average|rank|ranking|compare)\b", re.I)
+
+
+_SAMPLE_REQUEST = re.compile(r"\b(sample|samples|example (contacts|people|leads)|five (people|contacts|leads)|"
+                             r"5 (people|contacts|leads))\b", re.I)
+
+
+def sample_offer(question, query):
+    """Whether to offer the five-person sample: only when the person asked for a sample.
+
+    Returns None (no offer, nothing shown), or {"offer": True}, or
+    {"offer": False, "reason": ...} when a sample was asked for but the data
+    behind this answer holds only summary counts.
+    """
+
+    if not _SAMPLE_REQUEST.search(question or ""):
+        return None
+    from backend.db import db
+
+    names = provenance.datasets_in(query) if isinstance(query, dict) else []
+    metas = list(db["app_datasets"].find({"name": {"$in": names}}, {"label": 1, "shape": 1})) if names else []
+    if names and len(metas) == len(names) and all((m.get("shape") or {}).get("kind") == "summary" for m in metas):
+        return {"offer": False, "reason": (
+            f"'{metas[0].get('label') or metas[0]['_id']}' holds only summary counts (no individual companies or "
+            "people), so a five-person sample cannot be drawn from it. Ask about a dataset with individual records.")}
+    return {"offer": True}
+
+
+def summary_limitation(question, query):
+    """A note when individual names are asked for but the data holds only summary counts.
+
+    Returns None unless the question asks for individual companies/people and
+    every dataset the query read is a summary table (see
+    ``data_catalog.table_shape``): the answer must then say that names are not
+    in the data instead of presenting count rows as companies.
+    """
+
+    if not _NAME_REQUEST.search(question or "") or _AGGREGATE_WORDS.search(question or ""):
+        return None
+    from backend.db import db
+
+    names = provenance.datasets_in(query) if isinstance(query, dict) else []
+    if not names:
+        return None
+    metas = list(db["app_datasets"].find({"name": {"$in": names}}, {"label": 1, "shape": 1, "columns": 1}))
+    if len(metas) != len(names) or not all((m.get("shape") or {}).get("kind") == "summary" for m in metas):
+        return None
+    meta = metas[0]
+    dim = meta["shape"].get("dimension")
+    original = next((c.get("original") for c in meta.get("columns") or [] if c.get("name") == dim), dim)
+    what = f"per {original}"
+    return (f"'{meta.get('label') or meta['_id']}' holds summary counts {what}, not individual company or "
+            "contact records, so names are not available in this data. The matching counts are shown instead.")
 
 
 def provider_problem(error: str) -> tuple[str, str]:
@@ -372,6 +432,27 @@ class ChatRun:
             return
 
         history = _history(self.messages)
+
+        # An explicit wish to meet, get a demo or talk to the team: the booking card,
+        # never offered after ordinary data answers (backend/meeting_booking.py).
+        from backend import meeting_booking
+
+        if meeting_booking.is_meeting_request(question):
+            self.trace.route = "book_meeting"
+            ok, reason = await asyncio.to_thread(meeting_booking.status)
+            for event in self.tool_events("book_meeting", {"question": question},
+                                          {"configured": ok, "message": reason,
+                                           "team_timezone": meeting_booking.settings()["timezone"],
+                                           "thread_id": self.thread_id}):
+                yield event
+            yield self.text_start()
+            yield self.text(fallback_message_ui(
+                "Book a meeting with the team" if ok else "Meeting booking is not available yet",
+                "Pick a date and a free time in the card above. You can keep asking data questions at any time."
+                if ok else f"{reason} You can keep asking data questions in the meantime.",
+                "info" if ok else "warning"))
+            yield self.text_end()
+            return
 
         # "What opportunities / use cases / who should we target?" is answered
         # by the opportunity engine over the datasets in scope, with evidence.
@@ -665,6 +746,16 @@ class ChatRun:
 
         truncated = len(result) >= settings.max_result_rows
         try:
+            limitation = await asyncio.to_thread(summary_limitation, question, query)
+        except Exception:  # noqa: BLE001 - a missing note never blocks the verified result
+            logger.warning("summary limitation check failed", exc_info=True)
+            limitation = None
+        try:
+            offer = await asyncio.to_thread(sample_offer, question, query)
+        except Exception:  # noqa: BLE001 - no offer is the safe default
+            logger.warning("sample offer check failed", exc_info=True)
+            offer = None
+        try:
             source = await asyncio.to_thread(provenance.build, query, len(result), truncated)
         except Exception:  # noqa: BLE001 - provenance is reporting, never blocks an answer
             logger.warning("provenance failed", exc_info=True)
@@ -683,6 +774,8 @@ class ChatRun:
                 **({"field_fixes": field_fixes} if field_fixes else {}),
                 **({"value_fixes": value_fixes} if value_fixes else {}),
                 **({"provenance": source} if source else {}),
+                **({"limitation": limitation} if limitation else {}),
+                **({"sample": offer} if offer else {}),
             },
         ):
             yield event
@@ -699,15 +792,17 @@ class ChatRun:
         if simple:
             # A count or an empty result needs no extra model call.
             yield self.text(
-                fallback_data_ui(question, query, result, follow_ups=follow_ups)
+                fallback_data_ui(question, query, result, follow_ups=follow_ups, note=limitation)
             )
             yield self.text_end()
             for event in await self.report_events(question, query, result):
                 yield event
             return
 
+        answer_question = (f"{question}\n\nIMPORTANT DATA LIMITATION (state it in the first lines): {limitation}"
+                           if limitation else question)
         async for event in self.stream_ui(
-            data_messages(question, query, result, history, truncated),
+            data_messages(answer_question, query, result, history, truncated),
             "openui data answer",
             data=result,
             question=question,
@@ -721,7 +816,8 @@ class ChatRun:
                 if self.ui_problem == "unavailable"
                 else "The generated view did not pass validation, so the verified result is shown instead."
             )
-            yield self.text("\n" + fallback_data_ui(question, query, result, note=note))
+            yield self.text("\n" + fallback_data_ui(question, query, result,
+                                                    note=f"{limitation} {note}" if limitation else note))
 
         yield self.text_end()
         for event in await self.report_events(question, query, result):

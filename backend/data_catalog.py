@@ -63,7 +63,7 @@ from datetime import date, datetime, time, timedelta, timezone
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field
 
-from backend import data_pipeline, permissions, semantic_mapping
+from backend import data_pipeline, permissions, semantic_mapping, table_structure
 from backend import product_analytics
 from backend.admin import _audit
 from backend.config import INTERNAL_COLLECTIONS
@@ -84,7 +84,7 @@ versions = db["app_dataset_versions"]
 source_rows = db["app_dataset_rows"]
 
 MAX_FILE_BYTES = 15 * 1024 * 1024
-MAX_ROWS = 100_000
+MAX_ROWS = 250_000  # a 15 MB file holds at most a few hundred thousand rows
 MAX_COLUMNS = 300
 PREVIEW_ROWS = 8
 WORKSPACE_ROWS = 200  # rows sent to the full-screen import workspace (spreadsheet preview)
@@ -176,7 +176,9 @@ def _bad(code, message, status=400):
 def snake(text, fallback):
     """'Annual Revenue ($)' -> 'annual_revenue'. Field names the query agent can use."""
 
-    value = re.sub(r"[^0-9a-zA-Z]+", "_", str(text or "").strip()).strip("_").lower()
+    text = re.sub(r"^\s*#\s*(?=of\b)", "number ", str(text or ""), flags=re.I)  # '# of companies'
+    text = re.sub(r"^\s*#\s*$", "number", text)
+    value = re.sub(r"[^0-9a-zA-Z]+", "_", text.strip()).strip("_").lower()
     if not value:
         value = fallback
     if value[0].isdigit():
@@ -259,21 +261,28 @@ def apply_column_map(parsed, mapping):
         if column.get("derived_from") in final:
             renamed["derived_from"] = final[column["derived_from"]]
         columns.append(renamed)
-    documents, rows = [], []
+    documents, rows, kept_ranges = [], [], []
     numbers = parsed.get("source_rows") or [None] * len(parsed["documents"])
-    for doc, number in zip(parsed["documents"], numbers):
+    ranges = parsed.get("source_ranges") or [None] * len(parsed["documents"])
+    for doc, number, span in zip(parsed["documents"], numbers, ranges):
         mapped = {final[key]: value for key, value in doc.items() if key in final}
         if mapped:
             documents.append(mapped)
             rows.append(number)
+            kept_ranges.append(span)
     report = dict(parsed.get("report") or {})
     report["column_map"] = {source: target or None for source, target in mapping.items()}
-    return {**parsed, "columns": columns, "documents": documents, "source_rows": rows, "report": report}
+    return {**parsed, "columns": columns, "documents": documents, "source_rows": rows, "report": report,
+            "source_ranges": kept_ranges if parsed.get("source_ranges") else None}
 
 
 def dataset_name(filename):
     stem = re.sub(r"\.[^.]+$", "", filename or "")
     name = snake(stem, "dataset")
+    # '0000_Sample_Tech_CRM' -> 'sample_tech_crm' (a leading number code is not part of the name).
+    trimmed = re.sub(r"^(c_)?[0-9_]+", "", name)
+    if len(trimmed) >= 2:
+        name = trimmed
     if not name[0].isalpha():
         name = f"d_{name}"
     if len(name) < 2:
@@ -527,6 +536,7 @@ _SCALE_WORD = re.compile(r"^\+?\s*(thousand|million|billion|trillion)\b", re.IGN
 _MONEY_FIELD = re.compile(r"(usd|asset|deposit|revenue|income|equity|spend|sales|turnover|profit|capital)", re.I)
 _SKIP_DERIVE = re.compile(r"(^id$|_id$|^id_|rssd|fdic|ncua|charter|certificate|phone|zip|postal|code$)", re.I)
 _YESNO = re.compile(r"^(yes|no)\b", re.IGNORECASE)
+_AT_LEAST = re.compile(r"^\s*(over|above|more\s+than|greater\s+than|at\s+least|minimum|min\.?)\s+", re.IGNORECASE)
 
 
 def _normalise_text(value):
@@ -546,6 +556,9 @@ def parse_amount(value, money=False):
     """
 
     text = _normalise_text(value)
+    # 'Over $5 Billion' / 'More than 10,000': the number written is the lower bound, like '10,000+'.
+    # 'Under $1 Million' has no lower bound written, so it stays empty rather than guessed.
+    text = _AT_LEAST.sub("", text)
     match = _AMOUNT.match(text)
     if not match:
         return None, False
@@ -712,6 +725,43 @@ def processing_report(table, columns, original, types, derived, quality, stored_
     """
 
     operations = []
+    for entry in (table.get("structure") or {}).get("log") or []:
+        operations.append({"code": f"layout_{entry['code']}", "message": entry["message"]})
+    unnamed = table.get("unnamed_columns") or []
+    if unnamed:
+        empty = [n["column"] for n in unnamed if n["kind"] == "empty"]
+        marks = [n for n in unnamed if n["kind"] == "notes"]
+        if empty:
+            operations.append({"code": "empty_columns", "message":
+                               f"Left out empty column(s) without a header: {', '.join(empty)}."})
+        if marks:
+            operations.append({"code": "note_columns", "message":
+                               "Left out column(s) without a header that hold only a few scattered notes, not data: "
+                               + "; ".join(f"{n['column']} ({', '.join(repr(v) for v in n['values'])})" for n in marks)
+                               + ". The original file keeps them."})
+    if table.get("totals"):
+        where = "; ".join(f"row {t['row']}" for t in table["totals"][:8])
+        operations.append({"code": "total_rows", "message":
+                           f"Left out {len(table['totals'])} 'Total' row(s) ({where}): each equals the sum of the rows "
+                           "above it, so keeping it would double every sum and rank first in every answer."})
+    if table.get("stray"):
+        where = "; ".join(f"row {s['row']}: {', '.join(repr(v) for v in s['values'])}" for s in table["stray"])
+        operations.append({"code": "stray_cells", "message":
+                           f"Left out stray cell(s) below the table, separated from it by empty rows ({where}). "
+                           "They are not records; the original file keeps them."})
+    if table.get("tables"):
+        kinds = ", ".join(f"{t['type']} ({t['rows']})" for t in table["tables"])
+        operations.append({"code": "combined", "message":
+                           f"The {len(table['tables'])} tables are stored as one dataset with the columns Type, Name "
+                           f"and their counts: {kinds}. 'Type' says which table a row belongs to; tables are never "
+                           "added together."})
+    if table.get("section") and len((table.get("structure") or {}).get("sections") or []) > 1:
+        chosen = table["section"]
+        padding = (f" {chosen['padding_rows']} empty row(s) below it belong to longer tables beside it and are "
+                   "not records.") if chosen.get("padding_rows") else ""
+        operations.append({"code": "section", "message":
+                           f"This dataset is the table '{chosen['title']}' (columns {chosen['range']}, header on "
+                           f"row {chosen['header_row']}, {chosen['rows']} record(s)).{padding}"})
     if table.get("delimiter"):
         operations.append({"code": "delimiter", "message":
                            f"Read as {DELIMITER_NAMES.get(table['delimiter'], 'delimited')}-separated text."})
@@ -750,13 +800,18 @@ def processing_report(table, columns, original, types, derived, quality, stored_
         "types": {kind: types.count(kind) for kind in sorted(set(types))},
         "operations": operations,
         "warnings": [i["message"] for i in quality.get("issues", []) if i.get("level") == "warning"],
+        "section": table.get("section"),
     }
 
 
-def parse_upload(filename, content, sheet=None):
-    """Turn file bytes into (columns, types, documents, sheet info)."""
+def parse_upload(filename, content, sheet=None, section=None):
+    """Turn file bytes into (columns, types, documents, sheet info).
 
-    return _standardize(_extract_table(_read_file(filename, content, sheet)))
+    ``section``: which independent table of the sheet to read, when the sheet
+    holds several (see ``backend/table_structure.py``); the first by default.
+    """
+
+    return _standardize(_extract_table(_read_file(filename, content, sheet), section))
 
 
 def _read_file(filename, content, sheet=None):
@@ -810,8 +865,244 @@ def _title_rows(rows):
     return 0
 
 
-def _extract_table(raw):
-    """Extracting stage: header and body, empty rows and trailing columns dropped, limits checked."""
+def _section_summary(section):
+    return {"id": section["id"], "slug": section["slug"], "title": section["title"],
+            "range": section["range"], "header": section["header"], "header_row": section["header_row"],
+            "rows": len(section["rows"]), "separator_rows": section["separator_rows"],
+            "padding_rows": section["padding_rows"], "embedded_headers": section["embedded_headers"]}
+
+
+def _pick_section(structure, section):
+    sections = structure["sections"]
+    if section in (None, "", "all"):
+        return sections[0]
+    for item in sections:
+        if section in (item["id"], item["slug"]):
+            return item
+    raise _bad("bad_section", f"Unknown table '{str(section)[:40]}' in this sheet. "
+                              f"Choose one of: {', '.join(s['id'] for s in sections)}.")
+
+
+def _section_table(raw, structure, section):
+    """One independent table of a sheet with several (or with a generated header row)."""
+
+    chosen = _pick_section(structure, section)
+    if len(chosen["header"]) > MAX_COLUMNS:
+        raise _bad("too_large", f"Up to {MAX_COLUMNS} columns are supported.")
+    if len(chosen["rows"]) > MAX_ROWS:
+        raise _bad("too_large", f"Up to {MAX_ROWS:,} rows are supported; this file has more.", 413)
+    grid, row_numbers, totals = _drop_total_rows([list(r) for r in chosen["rows"]], list(chosen["row_numbers"]))
+    return {"header": [str(h) for h in chosen["header"]], "grid": grid, "totals": totals,
+            "sheets": raw["sheets"], "sheet": raw["sheet"], "delimiter": raw.get("delimiter"),
+            "title_rows": structure.get("title_rows") or [],
+            "blank_rows": chosen["separator_rows"],
+            "row_numbers": row_numbers, "header_row": chosen["header_row"],
+            "row_kind": raw.get("row_kind") or "row",
+            "column_letters": list(chosen["letters"]),
+            "section": _section_summary(chosen),
+            "structure": {"sections": [_section_summary(s) for s in structure["sections"]],
+                          "machine_header_row": structure.get("machine_header_row"),
+                          "derived_columns": structure.get("derived_columns") or [],
+                          "log": structure.get("log") or []}}
+
+
+LONG_FIELDS = ("type", "name")
+
+
+def _long_table(raw, structure):
+    """Every table of a multi-table sheet as ONE long table: Type | Name | measures.
+
+    The HR export (five side-by-side count tables) becomes 591 rows such as
+    ``Tech Installed | Workday | 13,380 | 87,565`` and ``Country | United
+    States | 340,804 | 2,230,245``. ``Type`` is the header of the table's
+    label column (what the row is), ``Name`` the label itself, and the
+    measures keep their own names (Companies, Contacts). Tables are kept
+    apart by ``Type``; nothing is added across them. Every record keeps its
+    file row number and its table's column range.
+    """
+
+    parts = []
+    for item in structure["sections"]:
+        sub = _section_table(raw, structure, item["id"])
+        parsed = _standardize(sub)
+        width = len(sub["header"])
+        cols = parsed["columns"][:width]
+        label = next((i for i, c in enumerate(cols) if c["type"] == "str"), 0)
+        parts.append((item, sub, cols, label))
+    measures, originals, letters = [], {}, {}
+    for item, sub, cols, label in parts:
+        for i, c in enumerate(cols):
+            if i == label:
+                continue
+            name = c["name"] if c["name"] not in LONG_FIELDS else f"{c['name']}_value"
+            if name not in originals:
+                originals[name] = c["original"]
+                measures.append(name)
+            letters.setdefault(name, {})[item["title"]] = sub["column_letters"][i]
+    header = ["Type", "Name"] + [originals[m] for m in measures]
+    grid, numbers, ranges = [], [], []
+    for item, sub, cols, label in parts:
+        kind = sub["header"][label] or item["title"]
+        positions = {}
+        for i, c in enumerate(cols):
+            if i != label:
+                positions[c["name"] if c["name"] not in LONG_FIELDS else f"{c['name']}_value"] = i
+        for row, number in zip(sub["grid"], sub["row_numbers"]):
+            grid.append([kind, row[label]] + [row[positions[m]] if m in positions else "" for m in measures])
+            numbers.append(number)
+            ranges.append(item["range"])
+    if len(grid) > MAX_ROWS:
+        raise _bad("too_large", f"Up to {MAX_ROWS:,} rows are supported; this file has more.", 413)
+    tables = [{"type": sub["header"][label] or item["title"], "title": item["title"], "range": item["range"],
+               "header_row": item["header_row"], "rows": len(sub["grid"])} for item, sub, cols, label in parts]
+    totals = [t for _, sub, _, _ in parts for t in sub.get("totals") or []]
+    return {"header": header, "grid": grid, "sheets": raw["sheets"], "sheet": raw["sheet"],
+            "delimiter": raw.get("delimiter"), "title_rows": structure.get("title_rows") or [],
+            "blank_rows": sum(i["separator_rows"] for i, *_ in parts),
+            "row_numbers": numbers, "header_row": min(i["header_row"] for i, *_ in parts),
+            "row_kind": raw.get("row_kind") or "row", "column_letters": [None] * len(header),
+            "column_sources": [{t["title"]: t["range"] for t in tables}, None] + [letters.get(m) for m in measures],
+            "source_ranges": ranges, "section": None, "tables": tables, "totals": totals,
+            "structure": {"sections": [_section_summary(x) for x in structure["sections"]],
+                          "machine_header_row": structure.get("machine_header_row"),
+                          "derived_columns": structure.get("derived_columns") or [],
+                          "log": structure.get("log") or []}}
+
+
+TOTAL_LABEL = re.compile(r"^\s*(grand\s+)?total\s*:?\s*$|^\s*sum\s*$", re.I)
+
+
+def _cell_number(cell):
+    text = re.sub(r"[,$€£₹%\s]", "", str(cell or ""))
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _drop_total_rows(grid, numbers):
+    """Leave out 'Total' rows whose numbers are exactly the sum of the other rows.
+
+    A pasted total would otherwise rank first in every 'which ... has the
+    most' answer and double every sum. Only a row labelled Total / Grand
+    total / Sum whose every number equals the column's sum (within 0.5%) is
+    left out; a 'Total' that does not add up is kept as data. Returns the
+    kept grid, its row numbers and the left-out rows for the report.
+    """
+
+    if len(grid) < 3:
+        return grid, numbers, []
+    width = max(len(r) for r in grid)
+    totals = [i for i, row in enumerate(grid) if any(TOTAL_LABEL.match(str(c)) for c in row[:2] if c)]
+    if not totals:
+        return grid, numbers, []
+    others = [row for i, row in enumerate(grid) if i not in totals]
+    dropped = []
+    for i in totals:
+        checked = 0
+        for c in range(width):
+            value = _cell_number(grid[i][c]) if c < len(grid[i]) else None
+            if value is None:
+                continue
+            column = [_cell_number(r[c]) for r in others if c < len(r) and r[c] != ""]
+            if not column or any(v is None for v in column):
+                checked = -1
+                break
+            total = sum(column)
+            if abs(total - value) > max(0.5, abs(total) * 0.005):
+                checked = -1
+                break
+            checked += 1
+        if checked > 0:
+            dropped.append(i)
+    if not dropped:
+        return grid, numbers, []
+    left = [{"row": numbers[i], "values": [c for c in grid[i] if c != ""][:4]} for i in dropped]
+    keep = [i for i in range(len(grid)) if i not in dropped]
+    return [grid[i] for i in keep], [numbers[i] for i in keep], left
+
+
+def _drop_unnamed_columns(grid, header):
+    """Columns with no header: empty ones are dropped, a few scattered notes are left out.
+
+    A column without a header that holds nothing (an empty column A, empty
+    columns at the right) is not data. One that holds only a few scattered
+    marks (at most 10 cells and 1% of the rows, e.g. 'd', 'done' typed while
+    working through the sheet) is left out and listed in the report. A
+    header-less column with real data is kept and named after its letter
+    ('Column G'). Returns the grid, headers, file column letters and notes.
+    """
+
+    keep, notes = [], []
+    limit = max(1, min(10, len(grid) // 100 or 1))
+    for c, name in enumerate(header):
+        if str(name).strip():
+            keep.append(c)
+            continue
+        values = [row[c] for row in grid if c < len(row) and row[c] != ""]
+        letter = table_structure.column_letter(c)
+        if not values:
+            notes.append({"column": letter, "kind": "empty", "values": []})
+        elif len(values) <= limit:
+            notes.append({"column": letter, "kind": "notes", "values": values[:6]})
+        else:
+            keep.append(c)
+    if len(keep) == len(header):
+        return grid, header, [table_structure.column_letter(c) for c in keep], []
+    named = [header[c] if str(header[c]).strip() else f"Column {table_structure.column_letter(c)}" for c in keep]
+    return ([[row[c] for c in keep] for row in grid], named,
+            [table_structure.column_letter(c) for c in keep], notes)
+
+
+STRAY_GAP = 2  # empty rows between the table and leftover cells below it
+
+
+def _drop_stray_rows(rows, numbers):
+    """Leave out leftover cells far below the table (e.g. a lone 'Conf' in J43).
+
+    A few nearly empty rows (at most 3, each with no more than a fifth of the
+    table's filled cells, at least one) that sit after two or more empty rows
+    at the bottom of the sheet are not records. They are listed in the
+    import report with their file row and value instead of being stored.
+    """
+
+    filled = [sum(1 for c in row if c != "") for row in rows]
+    last_data = None
+    tail = []
+    for index in range(len(rows) - 1, -1, -1):
+        if not filled[index]:
+            continue
+        gap = 0
+        k = index - 1
+        while k >= 0 and not filled[k]:
+            gap += 1
+            k -= 1
+        tail.append(index)
+        if gap >= STRAY_GAP and k >= 0:
+            last_data = k
+            break
+        if len(tail) > 3:
+            return rows, numbers, []
+    if last_data is None:
+        return rows, numbers, []
+    widest = max(filled[: last_data + 1])
+    if widest < 3 or any(filled[i] > max(1, widest // 5) for i in tail):
+        return rows, numbers, []
+    stray = [{"row": numbers[i], "values": [c for c in rows[i] if c != ""][:3]} for i in sorted(tail)]
+    keep = last_data + 1
+    return rows[:keep], numbers[:keep], stray
+
+
+def _extract_table(raw, section=None):
+    """Extracting stage: header and body, empty rows and trailing columns dropped, limits checked.
+
+    The layout is understood first (``table_structure.analyse``): a generated
+    header row, side-by-side or stacked tables, repeated headers and helper
+    columns from an earlier export are recognised and each table is read on
+    its own; several tables become ONE long table (``_long_table``: Type |
+    Name | measures) unless ``section`` picks one of them. A sheet that is
+    one plain table takes the path below unchanged.
+    """
 
     rows = raw["rows"]
     rows = [[_cell_text(c) if not isinstance(c, str) else c.strip() for c in row] for row in rows]
@@ -819,6 +1110,15 @@ def _extract_table(raw):
     # first row is the synthesized header, so record n sits at position n + 1.
     offset = 0 if raw.get("row_kind") == "record" else 1
     numbers = [index + offset for index in range(len(rows))]
+    if raw.get("row_kind") != "record":
+        structure = table_structure.analyse(rows, numbers)
+        if structure:
+            if section in (None, "", "all") and len(structure["sections"]) > 1:
+                return _long_table(raw, structure)
+            return _section_table(raw, structure, section)
+    if section not in (None, "", "all", "s1"):
+        raise _bad("bad_section", "This sheet holds a single table.")
+    rows, numbers, stray = _drop_stray_rows(rows, numbers)
     blank = sum(1 for row in rows if not any(cell != "" for cell in row))
     kept = [(n, row) for n, row in zip(numbers, rows) if any(cell != "" for cell in row)]
     numbers, rows = [n for n, _ in kept], [row for _, row in kept]
@@ -844,10 +1144,13 @@ def _extract_table(raw):
         raise _bad("too_large", f"Up to {MAX_ROWS:,} rows are supported; this file has more.", 413)
 
     grid = [[row[i] if i < len(row) else "" for i in range(width)] for row in body]
+    grid, row_numbers, totals = _drop_total_rows(grid, numbers[1:])
     original = [str(header[i]) if i < len(header) else "" for i in range(width)]
+    grid, original, letters, notes = _drop_unnamed_columns(grid, original)
     return {"header": original, "grid": grid, "sheets": raw["sheets"], "sheet": raw["sheet"],
             "delimiter": raw.get("delimiter"), "title_rows": titles, "blank_rows": blank,
-            "row_numbers": numbers[1:], "header_row": numbers[0], "row_kind": raw.get("row_kind") or "row"}
+            "row_numbers": row_numbers, "header_row": numbers[0], "row_kind": raw.get("row_kind") or "row",
+            "stray": stray, "totals": totals, "column_letters": letters, "unnamed_columns": notes}
 
 
 def _standardize(table):
@@ -860,8 +1163,9 @@ def _standardize(table):
 
     derived, skipped = _derive(columns, types, grid)
 
-    documents, rows_kept = [], []
+    documents, rows_kept, ranges_kept = [], [], []
     numbers = table.get("row_numbers") or [None] * len(grid)
+    ranges = table.get("source_ranges") or [None] * len(grid)
     for r, row in enumerate(grid):
         doc = {}
         for column, kind, value in zip(columns, types, row):
@@ -875,12 +1179,18 @@ def _standardize(table):
                     doc[extra["name"]] = value
             documents.append(doc)
             rows_kept.append(numbers[r])
+            ranges_kept.append(ranges[r])
 
+    letters = table.get("column_letters") or [table_structure.column_letter(i) for i in range(width)]
+    column_sources = table.get("column_sources") or []
     column_info = [
-        {"name": name, "original": orig, "type": kind,
+        {"name": name, "original": orig, "type": kind, "source_column": letters[i] if i < len(letters) else None,
          "filled": sum(1 for row in grid if row[i] != "")}
         for i, (name, orig, kind) in enumerate(zip(columns, original, types))
     ]
+    for i, sources in enumerate(column_sources):
+        if sources and i < len(column_info):
+            column_info[i]["sources"] = sources  # {table title: column letter in the file}
     quality = quality_report(column_info, grid, derived, skipped)
     for extra in derived:
         column_info.append({"name": extra["name"], "original": f"derived from {extra['source']}",
@@ -896,6 +1206,10 @@ def _standardize(table):
         "sheet": table["sheet"],
         "quality": quality,
         "report": processing_report(table, columns, original, types, derived, quality, len(documents)),
+        "section": table.get("section"),
+        "tables": table.get("tables"),
+        "structure": table.get("structure"),
+        "source_ranges": ranges_kept if table.get("source_ranges") else None,
     }
 
 
@@ -930,6 +1244,7 @@ def _public_meta(doc):
         "temporary": bool(doc.get("temporary")),
         "visibility": doc.get("visibility", "everyone"),
         "expires_at": _iso(doc.get("expires_at")) if doc.get("temporary") else None,
+        "section": doc.get("section"),
         "format": doc.get("format"),
         "version": doc.get("version"),
         "has_original": doc.get("original_file_id") is not None,
@@ -1029,8 +1344,12 @@ async def preview(
 ):
     """Parse the file and show what would be imported, without writing anything."""
 
-    parsed = parse_upload(file.filename, await _read(file), sheet or None)
+    content = await _read(file)
+    parsed = parse_upload(file.filename, content, sheet or None)
     suggested = suggested_name(file.filename, parsed["sheet"], parsed["sheets"])
+    sections = section_previews(file.filename, content, sheet or None, parsed)
+    if parsed.get("tables"):
+        suggested = section_prefix(file.filename, parsed["sheet"], parsed["sheets"])
     existing = datasets.find_one({"name": suggested}, {"_id": 0, "name": 1, "uploaded_by": 1, "visibility": 1})
     taken = bool(existing) or suggested in db.list_collection_names()
     return {
@@ -1053,7 +1372,77 @@ async def preview(
         "header_row": parsed.get("header_row"),
         "semantic": semantic_mapping.suggest(parsed["columns"], parsed["documents"]),
         "semantic_fields": semantic_mapping.SEMANTIC_CHOICES,
+        # Several independent tables in one sheet: shown one by one, stored as ONE long table.
+        "section": parsed.get("section"),
+        "sections": sections,
+        "tables": parsed.get("tables"),
+        "layout": (parsed.get("structure") or {}).get("log") or [],
     }
+
+
+SECTION_PREVIEW_ROWS = 5
+
+
+def section_prefix(filename, sheet, sheets):
+    """'hr_software_counts_20261203.csv' -> 'hr_software_counts' (a trailing date stamp is dropped)."""
+
+    return re.sub(r"_\d{6,}$", "", suggested_name(filename, sheet, sheets)) or "dataset"
+
+
+def table_shape(columns, documents, tables=None):
+    """What one record of the table is: an individual record, or a summary row per label.
+
+    A table with exactly one label column whose values are all different and
+    only number columns besides it is a summary (pre-aggregated) table, e.g.
+    one row per country with company and contact counts. Its rows are not
+    individual companies, so names of companies can never come from it.
+    """
+
+    dims, measures = _roles(columns)
+    shape = {"kind": "records", "dimensions": dims, "measures": measures}
+    if tables:
+        # Several count tables in one long table: one row per (type, name).
+        return {**shape, "kind": "summary", "dimension": "name", "partition": "type",
+                "types": [t["type"] for t in tables]}
+    if len(dims) == 1 and measures and documents:
+        labels = [doc.get(dims[0]) for doc in documents if doc.get(dims[0]) not in (None, "")]
+        if labels and len(labels) == len(documents) and len(set(map(str, labels))) == len(labels):
+            shape.update(kind="summary", dimension=dims[0])
+    return shape
+
+
+def _roles(columns):
+    """Dimensions (labels to group by) and measures (numbers to add up) of a parsed table."""
+
+    dims = [c["name"] for c in columns if c["type"] in ("str", "date", "bool") and not c.get("derived_from")]
+    measures = [c["name"] for c in columns if c["type"] in ("int", "float") and not c.get("derived_from")]
+    return dims, measures
+
+
+def section_previews(filename, content, sheet, first=None):
+    """Every independent table of the sheet, parsed on its own, for the upload preview.
+
+    ``None`` when the sheet is one plain table. ``first`` is the already parsed
+    upload, reused when it is that very table.
+    """
+
+    structure = (first or {}).get("structure")
+    if not structure:
+        return None
+    raw = _read_file(filename, content, sheet)
+    out = []
+    for item in structure["sections"]:
+        parsed = first if first and (first.get("section") or {}).get("id") == item["id"] else \
+            _standardize(_extract_table(raw, item["id"]))
+        dims, measures = _roles(parsed["columns"])
+        out.append({**item,
+                    "columns": parsed["columns"], "dimensions": dims, "measures": measures,
+                    "quality": {k: parsed["quality"].get(k) for k in ("score", "completeness", "missing_values",
+                                                                       "duplicate_rows")},
+                    "issues": parsed["quality"].get("issues") or [],
+                    "preview": redact_pii(parsed["documents"][:SECTION_PREVIEW_ROWS]),
+                    "preview_row_numbers": (parsed.get("source_rows") or [])[:SECTION_PREVIEW_ROWS]})
+    return out
 
 
 def _sheet_words(sheet):
@@ -1093,9 +1482,15 @@ async def upload(
     allow_duplicate: bool = Form(False),
     column_map: str | None = Form(None),
     semantic_map: str | None = Form(None),
+    section: str | None = Form(None),
     admin=Depends(permissions.require("datasets:create", session_only=True)),
 ):
     """Import one file (or sheet) as a queryable collection, optionally into a project.
+
+    A sheet that holds several independent tables (side by side or stacked,
+    see ``backend/table_structure.py``) is stored as **one dataset**, a long
+    table with the columns Type | Name | measures (``_long_table``), unless
+    ``section`` names a single table to import alone.
 
     ``column_map`` (JSON, optional): {detected column: field name, or "" to
     leave it out}, from the mapping step of the upload (see apply_column_map).
@@ -1111,15 +1506,18 @@ async def upload(
     return import_file(file.filename, await _read(file), actor=admin, name=name, label=label,
                        description=description, sheet=sheet, mode=mode, project=project, tags=tags,
                        temporary=temporary, visibility=visibility, allow_duplicate=allow_duplicate,
+                       section=section if section not in ("", "all") else None,
                        column_map=parse_column_map(column_map),
                        semantic_map=semantic_mapping.parse_semantic_map(semantic_map))
 
 
-def content_hash(content, sheet=None):
-    """Identity of an import: the file bytes plus the worksheet read from it."""
+def content_hash(content, sheet=None, section=None):
+    """Identity of an import: the file bytes plus the worksheet (and table) read from it."""
 
     digest = hashlib.sha256(content)
     digest.update(b"\x00sheet:" + (sheet or "").encode("utf-8"))
+    if section:
+        digest.update(b"\x00section:" + str(section).encode("utf-8"))
     return digest.hexdigest()
 
 
@@ -1150,8 +1548,8 @@ def find_duplicate(content_sha256, name, mode, actor):
 
 def import_file(filename, content, actor, name=None, label=None, description="", sheet=None,
                 mode="create", project=None, tags="", temporary=False, visibility=None,
-                allow_duplicate=False, retry_of=None, column_map=None, semantic_map=None):
-    """Parse, validate and store one sheet. Shared by the upload API, retries and scripts.
+                allow_duplicate=False, retry_of=None, column_map=None, semantic_map=None, section=None):
+    """Parse, validate and store one sheet (or one table of a sheet, ``section``). Shared by the upload API, retries and scripts.
 
     Safe by construction: the target project and name are checked before
     anything is written, rows go into a staging collection first, and the
@@ -1185,7 +1583,8 @@ def import_file(filename, content, actor, name=None, label=None, description="",
 
     params = {"name": (name or "").strip().lower() or None, "label": label, "description": description,
               "sheet": sheet, "mode": mode, "project": project, "tags": tags, "temporary": bool(temporary),
-              "visibility": visibility, "column_map": column_map, "semantic_map": semantic_map}
+              "visibility": visibility, "column_map": column_map, "semantic_map": semantic_map,
+              "section": section}
     file_id, raw_sha = data_pipeline.store_original(filename, content, actor["username"])
     job = data_pipeline.Job.start(owner=actor["username"], filename=filename, file_id=file_id, sha=raw_sha,
                                   size=len(content), params=params, retry_of=retry_of)
@@ -1197,7 +1596,8 @@ def import_file(filename, content, actor, name=None, label=None, description="",
         result = _run_import(job, filename, content, actor, name=name, label=label, description=description,
                              sheet=sheet, mode=mode, target_project=target_project, project=project, tags=tags,
                              temporary=temporary, visibility=visibility, allow_duplicate=allow_duplicate,
-                             file_id=file_id, column_map=column_map, semantic_map=semantic_map)
+                             file_id=file_id, column_map=column_map, semantic_map=semantic_map,
+                             section=section)
     except BaseException as error:  # noqa: BLE001 - recorded, then re-raised unchanged
         job.fail(error)
         failure = job.doc.get("error") or {}
@@ -1221,16 +1621,23 @@ def import_file(filename, content, actor, name=None, label=None, description="",
 
 
 def _run_import(job, filename, content, actor, *, name, label, description, sheet, mode, target_project,
-                project, tags, temporary, visibility, allow_duplicate, file_id, column_map=None, semantic_map=None):
+                project, tags, temporary, visibility, allow_duplicate, file_id, column_map=None, semantic_map=None,
+                section=None):
     with job.stage("validating"):
         detected = data_pipeline.detect_format(filename, content)
         job.set(format=detected["format"])
     with job.stage("processing"):
         raw = _read_file(filename, content, sheet or None)
     with job.stage("extracting"):
-        table = _extract_table(raw)
+        table = _extract_table(raw, section)
     with job.stage("standardizing"):
-        parsed = apply_column_map(_standardize(table), column_map)
+        standard = _standardize(table)
+        if section and (column_map or semantic_map):
+            # One table of a multi-table file: the mapping was made for all of them together.
+            known = {c["name"] for c in standard["columns"]}
+            column_map = {k: v for k, v in (column_map or {}).items() if k in known} or None
+            semantic_map = {k: v for k, v in (semantic_map or {}).items() if k in known} or None
+        parsed = apply_column_map(standard, column_map)
     with job.stage("saving"):
         result = _save_import(filename, content, actor, parsed, name=name, label=label, description=description,
                               mode=mode, target_project=target_project, project=project, tags=tags,
@@ -1249,7 +1656,9 @@ def _run_import(job, filename, content, actor, *, name, label, description, shee
 
 def _save_import(filename, content, actor, parsed, *, name, label, description, mode, target_project, project,
                  tags, temporary, visibility, allow_duplicate, file_id, detected, job):
-    name = (name or suggested_name(filename, parsed["sheet"], parsed["sheets"])).strip().lower()
+    default = (section_prefix(filename, parsed["sheet"], parsed["sheets"]) if parsed.get("tables")
+               else suggested_name(filename, parsed["sheet"], parsed["sheets"]))
+    name = (name or default).strip().lower()
     job.set(dataset=name)
     _check_name(name, mode, actor)
     existing = datasets.find_one({"name": name})
@@ -1265,12 +1674,14 @@ def _save_import(filename, content, actor, parsed, *, name, label, description, 
     documents = parsed["documents"]
     if not documents:
         raise _bad("bad_file", "No rows with values were found.")
-    sha = content_hash(content, parsed["sheet"])
+    section = parsed.get("section")
+    sha = content_hash(content, parsed["sheet"], section["id"] if section else None)
     duplicate = None if allow_duplicate else find_duplicate(sha, name, mode, actor)
     if duplicate:
         message = (f"This file was already appended to '{duplicate}'. Appending it again would count every row twice."
                    if mode == "append" else
-                   f"This exact file{' and sheet' if parsed['sheet'] else ''} is already loaded as '{duplicate}'.")
+                   f"This exact file{' and sheet' if parsed['sheet'] else ''}{' and table' if section else ''} "
+                   f"is already loaded as '{duplicate}'.")
         raise HTTPException(status_code=409, detail={
             "code": "duplicate_import", "message": message + " Tick 'import anyway' to load it again.",
             "dataset": duplicate})
@@ -1295,7 +1706,8 @@ def _save_import(filename, content, actor, parsed, *, name, label, description, 
     _record_source_rows(name, version, parsed, replace=mode != "append")
     now = datetime.now(timezone.utc)
     total = collection.count_documents({})
-    clean_label = (label or "").strip()[:80] or name.replace("_", " ").title()
+    clean_label = (label or "").strip()[:80] or " ".join(
+        w.upper() if w in table_structure.ABBREVIATIONS else w.capitalize() for w in name.split("_") if w)
     datasets.update_one(
         {"name": name},
         {
@@ -1304,8 +1716,13 @@ def _save_import(filename, content, actor, parsed, *, name, label, description, 
                 "description": (description or "").strip()[:500],
                 "filename": filename,
                 "sheet": parsed["sheet"],
-                "columns": [{"name": c["name"], "type": c["type"], "original": c.get("original") or c["name"]}
+                "columns": [{"name": c["name"], "type": c["type"], "original": c.get("original") or c["name"],
+                             "source_column": c.get("source_column")}
                             for c in parsed["columns"]],
+                # Which table of the sheet this is, when the sheet holds several (lineage).
+                "section": section,
+                "shape": table_shape(parsed["columns"], documents, parsed.get("tables")),
+                "tables": parsed.get("tables"),
                 "rows": total,
                 "row_kind": parsed.get("row_kind"),
                 "quality": parsed["quality"],
@@ -1336,7 +1753,8 @@ def _save_import(filename, content, actor, parsed, *, name, label, description, 
         project_store.assign(target_project["_id"], [name])
     versions.insert_one({
         "name": name, "version": version, "mode": mode, "content_sha256": sha,
-        "filename": filename, "sheet": parsed["sheet"], "rows_imported": len(documents), "rows_total": total,
+        "filename": filename, "sheet": parsed["sheet"], "section": section,
+        "rows_imported": len(documents), "rows_total": total,
         "columns": [{"name": c["name"], "type": c["type"]} for c in parsed["columns"]],
         "imported_by": actor["username"], "imported_at": now,
         "file_id": file_id, "format": detected["format"], "job_id": job.id,
@@ -1361,6 +1779,7 @@ def _save_import(filename, content, actor, parsed, *, name, label, description, 
         "version": version,
         "content_sha256": sha,
         "format": detected["format"],
+        "section": section,
     }
 
 
@@ -1379,10 +1798,14 @@ def _record_source_rows(name, version, parsed, replace):
     if replace:
         source_rows.delete_many({"d": name})
     batch = []
-    for doc, number in zip(parsed["documents"], numbers):
+    spans = parsed.get("source_ranges") or [None] * len(numbers)
+    for doc, number, span in zip(parsed["documents"], numbers, spans):
         if number is None or "_id" not in doc:
             continue
-        batch.append({"_id": doc["_id"], "d": name, "v": version, "r": number, "s": parsed.get("sheet")})
+        ref = {"_id": doc["_id"], "d": name, "v": version, "r": number, "s": parsed.get("sheet")}
+        if span:
+            ref["c"] = span  # column range of the table this record came from
+        batch.append(ref)
         if len(batch) >= BATCH:
             source_rows.insert_many(batch, ordered=False)
             batch = []
@@ -1397,7 +1820,8 @@ def source_row_refs(name, ids):
         return {}
     found = {}
     for ref in source_rows.find({"_id": {"$in": list(ids)}, "d": name}):
-        found[ref["_id"]] = {"row": ref.get("r"), "sheet": ref.get("s"), "version": ref.get("v")}
+        found[ref["_id"]] = {"row": ref.get("r"), "sheet": ref.get("s"), "version": ref.get("v"),
+                             "columns": ref.get("c")}
     return found
 
 
@@ -1451,7 +1875,8 @@ def retry_job(job_id: str, payload: RetryOptions | None = None,
                              project=params.get("project"), tags=params.get("tags") or "",
                              temporary=bool(params.get("temporary")), visibility=params.get("visibility"),
                              allow_duplicate=bool(payload and payload.allow_duplicate), retry_of=job["_id"],
-                             column_map=params.get("column_map"), semantic_map=params.get("semantic_map"))
+                             column_map=params.get("column_map"), semantic_map=params.get("semantic_map"),
+                             section=params.get("section"))
     finally:
         newest = data_pipeline.import_jobs.find_one({"retry_of": job["_id"]}, {"_id": 1}, sort=[("created_at", -1)])
         if newest:
@@ -1510,7 +1935,8 @@ def compare(name: str, rows: int = 10, user=Depends(permissions.require("dataset
     original = None
     content = data_pipeline.read_original(doc["original_file_id"]) if doc.get("original_file_id") is not None else None
     if content is not None:
-        table = _extract_table(_read_file(doc.get("filename") or "", content, doc.get("sheet")))
+        table = _extract_table(_read_file(doc.get("filename") or "", content, doc.get("sheet")),
+                               (doc.get("section") or {}).get("id"))
         original = {
             "columns": table["header"],
             "rows": redact_pii([dict(zip(table["header"], row)) for row in table["grid"][:rows]]),

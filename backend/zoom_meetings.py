@@ -260,6 +260,10 @@ def callback(request: Request, code: str | None = None, state: str | None = None
     if response.status_code != 200 or not response.json().get("access_token"):
         return _back("error")
     _store(user["username"], response.json())
+    # The role at connection time: a manager's connection hosts meetings booked in the chat
+    # (backend/meeting_booking.py) unless BOOKING_HOST_USERNAME names someone else.
+    connections.update_one({"username": user["username"]},
+                           {"$set": {"role": permissions.normalize_role(user.get("role"))}})
     _remember_profile(user["username"])
     _audit(user, "zoom.connect", {})
     return _back("connected")

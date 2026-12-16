@@ -198,6 +198,12 @@ def dataset_record(name):
         "source": "upload" if meta else "seeded collection",
         "filename": meta.get("filename"),
         "sheet": meta.get("sheet"),
+        # The table of the sheet this dataset is, when the sheet holds several.
+        "section": ({k: (meta.get("section") or {}).get(k) for k in ("id", "title", "range", "header_row")}
+                    if meta.get("section") else None),
+        "shape": meta.get("shape"),
+        "source_columns": {c["name"]: c["source_column"] for c in meta.get("columns") or []
+                           if c.get("source_column")},
         "imported_by": meta.get("uploaded_by"),
         "imported_at": uploaded.isoformat() if hasattr(uploaded, "isoformat") else uploaded,
         "content_sha256": (meta.get("content_sha256") or "")[:16] or None,
@@ -316,6 +322,8 @@ def explanation(record, columns, source):
         parts.append(f"file {record['filename']}")
     if record.get("sheet"):
         parts.append(f"worksheet {record['sheet']}")
+    if record.get("section"):
+        parts.append(f"table '{record['section']['title']}' (columns {record['section']['range']})")
     originals = record.get("original_columns") or {}
     if columns:
         shown = [originals.get(c, c) for c in columns[:6]]

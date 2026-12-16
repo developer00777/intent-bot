@@ -2,7 +2,7 @@
 
 import dynamic from "next/dynamic";
 import { useEffect, useMemo, useState } from "react";
-import { BarChart3, Database, FileBarChart, Globe, LogOut, Moon, Sun } from "lucide-react";
+import { BarChart3, FileBarChart, Globe, LogOut, Moon, Sun } from "lucide-react";
 import {
   AgentInterface,
   agUIAdapter,
@@ -23,6 +23,7 @@ import { webResearchRenderer } from "@/components/research-card";
 import { QueryableAssistantMessage } from "@/components/assistant-message";
 import { renderSidebar, SettingsButton, TOOL_ROUTES } from "@/components/app-sidebar";
 import { artifactRenderers as queryRenderers } from "@/components/query-inspector";
+import { bookingRenderer } from "@/components/booking-card";
 import { ChatFileDrop, Restricted } from "@/components/admin-only";
 import { Backdrop } from "@/components/backdrop";
 import { VoiceDock } from "@/components/voice-dock";
@@ -32,8 +33,7 @@ import { identify, track, trackPage } from "@/lib/analytics";
 import { SessionProvider } from "@/lib/session";
 import { artifactStorage } from "@/lib/artifact-storage";
 import { queryableDarkTheme, queryableLightTheme } from "@/lib/theme";
-import { LIST_EVENT } from "@/lib/project";
-import { BRAND_LOGOS, PROMPT_TEMPLATES, STARTERS } from "@/lib/starters";
+import { BRAND_LOGOS } from "@/lib/starters";
 
 // Each tool page is its own download, fetched when it is first opened, so the
 // chat appears without waiting for the lab, admin console, maps and the rest.
@@ -50,9 +50,11 @@ const SearchPage = dynamic(() => import("@/components/tools/search-page").then((
 const SettingsPage = dynamic(() => import("@/components/tools/settings-page").then((m) => m.SettingsPage), { ssr: false, loading: pageLoading });
 
 const MODEL_STORAGE_KEY = "queryable-chat-model";
+const NO_STARTERS: never[] = [];
+const NO_TEMPLATES: PromptTemplate[] = [];
 
 // Captured once at mount by ChatProvider, so it must be a stable module constant.
-const artifactRenderers = [reportRenderer, ...queryRenderers, geoMapRenderer, visualAnalysisRenderer, dataInsightsRenderer, opportunitiesRenderer, webResearchRenderer];
+const artifactRenderers = [reportRenderer, ...queryRenderers, geoMapRenderer, visualAnalysisRenderer, dataInsightsRenderer, opportunitiesRenderer, webResearchRenderer, bookingRenderer];
 // Sidebar "Artifacts" library: each category is one nav item and one section
 // of the per-conversation workspace rail. Types match the renderers above and
 // backend/artifacts.py TOOL_TYPES. Maps and queries have no category on purpose:
@@ -180,44 +182,9 @@ export default function CloudChat() {
     };
   }, []);
 
-  // Welcome-screen questions built from the columns of the datasets this user
-  // can read. A fresh workspace shows nothing under the chat box; the
-  // suggestions fill in as soon as a datacard is uploaded (the upload fires
-  // LIST_EVENT) and disappear again if every dataset is removed.
-  const [templates, setTemplates] = useState<PromptTemplate[]>(PROMPT_TEMPLATES);
-  const [starters, setStarters] = useState(STARTERS);
-  useEffect(() => {
-    if (!user) return;
-    let cancelled = false;
-    const refresh = async () => {
-      const response = await authFetch("/api/suggestions");
-      if (!response.ok || cancelled) return;
-      const data = (await response.json()) as { groups: { dataset: string; label: string; questions: string[] }[] };
-      if (cancelled) return;
-      if (!data.groups.length) {
-        setStarters(STARTERS);
-        setTemplates(PROMPT_TEMPLATES);
-        return;
-      }
-      setStarters(data.groups.slice(0, 4).map((group) => {
-        const q = group.questions[1] ?? group.questions[0];
-        return { displayText: q, prompt: q, icon: <BarChart3 size={14} /> };
-      }));
-      setTemplates(data.groups.slice(0, 6).map((group) => ({
-        displayText: group.label,
-        prompt: "",
-        icon: <Database size={16} />,
-        completions: group.questions.map((q) => ({ displayText: q, prompt: q, icon: <></> })),
-      })));
-    };
-    const onChange = () => void refresh();
-    void refresh();
-    window.addEventListener(LIST_EVENT, onChange);
-    return () => {
-      cancelled = true;
-      window.removeEventListener(LIST_EVENT, onChange);
-    };
-  }, [user]);
+  // The start page is only the greeting and the chat box: no suggestions,
+  // templates or other content under it (user's choice, 2026-12-16).
+  const starters = NO_STARTERS;
 
   const chooseModel = (model: string) => setSavedModel(model);
 
@@ -361,8 +328,7 @@ export default function CloudChat() {
 
           <AgentInterface.Welcome
             title={user ? `Good to see you, ${user.display_name.split(" ")[0]}` : "Queryable Chatbot"}
-            description="Ask about any dataset you can use. Every internal number comes from your data and can be traced to its source; web research is shown separately with citations."
-            promptTemplates={templates}
+            promptTemplates={NO_TEMPLATES}
           />
 
           <NavTracker />

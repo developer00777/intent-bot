@@ -624,3 +624,8 @@ body {
 .qc-app .openui-agent-conversation-starter-item-short__text { white-space: normal; text-align: left; overflow-wrap: anywhere; }
 .qc-app .openui-agent-welcome-screen__desktop-starters .openui-agent-conversation-starter--short { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; max-height: none; }
 .qc-app .openui-agent-conversation-starter-item-short { max-width: 100%; flex: 0 1 auto; }
+
+/* Start page: only the greeting and the chat box; nothing below it. */
+.qc-app .openui-agent-welcome-screen__starters-layers,
+.qc-app .openui-agent-welcome-screen__desktop-starters,
+.qc-app .openui-agent-welcome-screen__chip-row { display: none; }

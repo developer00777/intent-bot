@@ -37,6 +37,10 @@ type QueryResult = {
   provenance?: Provenance;
   kpis?: KpiCard[];
   follow_ups?: FollowUp[];
+  /** Individual names were asked for but the data holds only summary counts. */
+  limitation?: string;
+  /** Set only when the person asked for a sample (backend chat_service.sample_offer). */
+  sample?: { offer: boolean; reason?: string };
 };
 
 type ProvenanceDataset = {
@@ -241,6 +245,9 @@ function ResultWorkspace({ args, result }: { args: QueryArgs; result: QueryResul
   const source = result.provenance?.datasets?.[0]?.label ?? args.collection;
   return (
     <div className="qr-workspace">
+      {result.limitation && (
+        <p className="qr-note" role="note"><TriangleAlert size={14} aria-hidden="true" /> {result.limitation}</p>
+      )}
       <KpiStatCards cards={result.kpis ?? []} />
       <FollowUpSuggestions items={result.follow_ups ?? []} onExport={rows.length ? () => downloadRowsCsv(rows, filename) : undefined} />
       <div className="qr-workspace__actions">
@@ -249,10 +256,15 @@ function ResultWorkspace({ args, result }: { args: QueryArgs; result: QueryResul
           {tableOpen ? "Hide results table" : `Results table (${rows.length.toLocaleString()} row${rows.length === 1 ? "" : "s"})`}
           <ChevronDown size={14} aria-hidden="true" className="qr-action__chevron" data-open={tableOpen} />
         </button>
-        <button type="button" className="qr-action" onClick={() => setSampleOpen(true)}>
-          <UserRoundSearch size={14} aria-hidden="true" /> Five-person sample
-        </button>
+        {result.sample?.offer && (
+          <button type="button" className="qr-action" onClick={() => setSampleOpen(true)}>
+            <UserRoundSearch size={14} aria-hidden="true" /> Five-person sample
+          </button>
+        )}
       </div>
+      {result.sample && !result.sample.offer && result.sample.reason && (
+        <p className="qr-note" role="note">{result.sample.reason}</p>
+      )}
       {tableOpen && (
         <ResultsTable rows={rows} totalRows={result.rows_returned} truncated={result.truncated} filename={filename} />
       )}

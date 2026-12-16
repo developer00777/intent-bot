@@ -255,6 +255,8 @@ def list_datasets(user=Depends(permissions.require("datasets:read"))):
             "source": "upload" if doc else "sample",
             "filename": (doc or {}).get("filename"),
             "sheet": (doc or {}).get("sheet"),
+            # A long table of several count tables: its Type values (quick filters in the explorer).
+            "types": [t["type"] for t in (doc or {}).get("tables") or []],
             "owner": (doc or {}).get("uploaded_by"),
             "visibility": (doc or {}).get("visibility", "everyone") if doc else "everyone",
             "uploaded_at": _jsonable((doc or {}).get("uploaded_at")),
@@ -304,6 +306,45 @@ def rows(
         "masked": not can_edit,
         "source": "upload" if doc else "sample",
     }
+
+
+SHEET_ROWS = 5000
+
+
+@router.get("/{name}/sheet")
+def sheet(name: str, user=Depends(require_user)):
+    """A file with several count tables, laid out the way the raw file was: side by side.
+
+    The dataset is stored as one structured table (Type | Name | counts);
+    this view puts each Type back into its own block of columns (e.g.
+    Tech Installed | Companies | Contacts, then Industry | Companies |
+    Contacts ...), in file order, with clean headers and typed numbers.
+    """
+
+    doc, can_edit = _access(user, name)
+    tables = (doc or {}).get("tables") or []
+    if not tables:
+        raise _bad("not_structured", "This dataset is a single table; use the rows view.")
+    columns = [c for c in _columns(name, doc) if c["name"] not in ("type", "name") and not c.get("derived")]
+    originals = {c["name"]: c.get("original") for c in (doc or {}).get("columns") or []}
+    blocks = []
+    for table in tables:
+        docs = list(read_db[name].find({"type": table["type"]}, {"_id": 0}, sort=[("_id", 1)],
+                                       limit=SHEET_ROWS, max_time_ms=10_000))
+        docs = [{k: _jsonable(v) for k, v in d.items()} for d in docs]
+        if not can_edit:
+            docs = redact_pii(docs)
+        used = [c for c in columns if any(d.get(c["name"]) not in (None, "") for d in docs)]
+        blocks.append({
+            "type": table["type"],
+            "range": table.get("range"),
+            "headers": [table["type"]] + [originals.get(c["name"]) or c["name"] for c in used],
+            "fields": ["name"] + [c["name"] for c in used],
+            "kinds": ["str"] + [c["type"] for c in used],
+            "rows": [[d.get(f) for f in ["name"] + [c["name"] for c in used]] for d in docs],
+        })
+    return {"dataset": name, "label": (doc or {}).get("label") or name, "filename": (doc or {}).get("filename"),
+            "blocks": blocks, "rows": max((len(b["rows"]) for b in blocks), default=0)}
 
 
 def _number(value):

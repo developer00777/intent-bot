@@ -65,6 +65,7 @@ export function ToolPage({
   description,
   actions,
   children,
+  wide = false,
 }: {
   icon: React.ReactNode;
   eyebrow: string;
@@ -72,9 +73,11 @@ export function ToolPage({
   description?: string;
   actions?: React.ReactNode;
   children: React.ReactNode;
+  /** Use the whole width of the window (data grids), not the reading column. */
+  wide?: boolean;
 }) {
   return (
-    <div className="qc-tool-page">
+    <div className="qc-tool-page" data-wide={wide}>
       <div className="qc-tool-page__inner">
         <header className="qc-tool-page__head">
           <div>

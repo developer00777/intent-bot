@@ -20,6 +20,7 @@ from backend.db import ping, project_scope
 from backend.guardrails import GuardrailViolation, check_question
 from backend import dashboard, insights, project_lab
 from backend import ai_briefing, auto_insights, datacard_extras, mcp_connections, mcp_oauth, monitors, semantic_mapping, suggestions, web_research, zoom_meetings
+from backend import meeting_booking
 from backend.langchain_agent import run_langchain_agent
 from backend.jev_router import route_question
 from backend.observability import logger, metrics_snapshot
@@ -70,6 +71,7 @@ app.include_router(semantic_mapping.router)
 app.include_router(datacard_extras.router)
 app.include_router(mcp_oauth.router)
 app.include_router(zoom_meetings.router)
+app.include_router(meeting_booking.router)
 app.include_router(mcp_connections.router)
 
 executor = ThreadPoolExecutor(max_workers=4)
@@ -94,6 +96,7 @@ def startup():
         agent_api.ensure_indexes()
         monitors.ensure_indexes()
         zoom_meetings.ensure_indexes()
+        meeting_booking.ensure_indexes()
         mcp_connections.ensure_indexes()
         mcp_oauth.ensure_indexes()
         # Demo projects for the bundled sample datasets: off unless asked for,

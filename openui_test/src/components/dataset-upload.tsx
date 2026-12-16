@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { AlertTriangle, CheckCircle2, Clock, Info, Maximize2, MessageSquarePlus, Save, Search, ShieldCheck } from "lucide-react";
 
 import { FileCard, FileDropzone, fileProblem } from "@/components/file-dropzone";
+import { DetectedTables, type DetectedTable, type LayoutNote } from "@/components/detected-tables";
 import { FileViewer } from "@/components/file-viewer";
 import { ImportPatchbay } from "@/components/import-patchbay";
 import { ColumnProfile, SpreadsheetPreview, StatCard, StepNav, WorkspaceShell, type StepId } from "@/components/import-workspace";
@@ -44,6 +45,9 @@ type Preview = {
   header_row?: number | null;
   semantic?: SemanticSuggestion;
   semantic_fields?: SemanticChoice[];
+  /** Several independent tables in the sheet, shown one by one; stored as ONE dataset (Type | Name | counts). */
+  sections?: DetectedTable[] | null;
+  layout?: LayoutNote[];
 };
 export type UploadResult = {
   name: string;
@@ -157,6 +161,8 @@ export function DatasetUpload({
   const [choices, setChoices] = useState<SemanticChoices>({});
   const [accepted, setAccepted] = useState<Set<string>>(new Set());
   const [meaningFilter, setMeaningFilter] = useState("");
+  // Multi-table sheet: show the tables as found, or the one structured result.
+  const [previewView, setPreviewView] = useState<"tables" | "result">("tables");
 
   const loadPreview = useCallback(async (next: File, nextSheet?: string) => {
     setBusy("preview");
@@ -173,6 +179,7 @@ export function DatasetUpload({
       setChoices({});
       setAccepted(new Set());
       setStep("preview");
+      setPreviewView("tables");
       setSheet(data.sheet ?? "");
       setName(data.suggested_name);
       setTags((data.suggested_tags ?? []).join(", "));
@@ -216,6 +223,9 @@ export function DatasetUpload({
     return { ...state, skippedCount: skippedSet.size };
   }, [preview?.semantic?.columns, choices, accepted, skippedSet]);
   const reviewPending = review.pending.length;
+  // A sheet with several tables: they become one structured dataset (Type | Name | counts).
+  const multi = (preview?.sections?.length ?? 0) > 1;
+  const ready = mappingReady && reviewPending === 0;
 
   useEffect(() => {
     // Start the preview after the effect, so its state updates are not synchronous.
@@ -236,7 +246,7 @@ export function DatasetUpload({
 
   /** temporary = "Use without saving": queryable now, deleted automatically after 24 hours. */
   const upload = async (temporary: boolean, allowDuplicate = false) => {
-    if (!file || !mappingReady || !mappingCheck) return;
+    if (!file || !ready || !mappingCheck) return;
     setBusy("upload");
     setError("");
     setDuplicate(null);
@@ -361,7 +371,7 @@ export function DatasetUpload({
       {preview && file && (
         <WorkspaceShell
           title={`Import ${preview.filename}`}
-          subtitle={`${preview.rows.toLocaleString()} rows · ${preview.columns.length} columns${preview.sheet ? ` · worksheet "${preview.sheet}"` : ""}`}
+          subtitle={`${preview.rows.toLocaleString()} rows · ${preview.columns.length} columns${multi ? ` · ${preview.sections!.length} tables structured into one dataset` : ""}${preview.sheet ? ` · worksheet "${preview.sheet}"` : ""}`}
           step={step}
           onStep={onStep}
           blocked={blocked}
@@ -370,11 +380,11 @@ export function DatasetUpload({
             <StepNav step={step} onStep={onStep} blocked={blocked}>
               {step === "publish" && (
                 <>
-                  <button type="button" className="qc-ghost-button" disabled={busy !== "" || !nameOk || mode === "append" || !mappingReady || reviewPending > 0}
+                  <button type="button" className="qc-ghost-button" disabled={busy !== "" || !nameOk || mode === "append" || !ready}
                           onClick={() => void upload(true)} title="Ask questions about it now; it is deleted automatically after 24 hours">
                     <Clock size={15} /> Use without saving
                   </button>
-                  <button type="button" className="qc-primary-button" disabled={busy !== "" || !nameOk || !mappingReady || reviewPending > 0}
+                  <button type="button" className="qc-primary-button" disabled={busy !== "" || !nameOk || !ready}
                           onClick={() => void upload(false)}>
                     <Save size={15} />
                     {busy === "upload"
@@ -401,7 +411,22 @@ export function DatasetUpload({
             </p>
           )}
 
-          {step === "preview" && (
+          {step === "preview" && multi && (
+            <div className="dt-switch" role="tablist" aria-label="What to show">
+              <button type="button" role="tab" aria-selected={previewView === "tables"} onClick={() => setPreviewView("tables")}>
+                {preview.sections!.length} tables found in the file
+              </button>
+              <button type="button" role="tab" aria-selected={previewView === "result"} onClick={() => setPreviewView("result")}>
+                Structured result (one dataset)
+              </button>
+            </div>
+          )}
+
+          {step === "preview" && multi && previewView === "tables" && (
+            <DetectedTables tables={preview.sections!} layout={preview.layout ?? []} name={name} />
+          )}
+
+          {step === "preview" && (!multi || previewView === "result") && (
             <SpreadsheetPreview
               columns={preview.columns}
               rows={preview.workspace_rows ?? preview.preview}

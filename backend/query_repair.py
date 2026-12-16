@@ -189,6 +189,19 @@ def normalize_query(query, schema=None):
             query["field"] = fixer.fix(query["field"])
 
         operation = query.get("operation")
+        if operation == "find" and isinstance(query.get("pipeline"), list) and query["pipeline"]:
+            # A find that carries pipeline stages ($sort/$limit...) means an aggregation: run it as
+            # one instead of ignoring the stages (which returned every row, unsorted).
+            stages = [stage for stage in query.pop("pipeline") if isinstance(stage, dict)]
+            if query.get("filters"):
+                stages.insert(0, {"$match": query.pop("filters")})
+            query.pop("filters", None)
+            fields = [f for f in (query.pop("fields", None) or []) if isinstance(f, str)]
+            if fields and not any("$project" in stage for stage in stages):
+                stages.append({"$project": {"_id": 0, **{f: 1 for f in fields}}})
+            query["operation"] = "aggregate"
+            query["pipeline"] = stages
+            operation = "aggregate"
         sort, limit, skip = query.pop("sort", None), query.pop("limit", None), query.pop("skip", None)
         if operation == "find" and (sort or limit or skip):
             pipeline = []

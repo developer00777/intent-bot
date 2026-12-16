@@ -244,3 +244,17 @@
 .zm__result { margin: 0; padding: 10px 12px; border-radius: 10px; font-size: 13px; border: 1px solid var(--qc-line); }
 .zm__result--ok { border-color: #1a7f4b; color: #1a7f4b; }
 .zm__result--bad { border-color: #a15c00; color: #a15c00; }
+
+/* Several tables in one sheet (detected-tables.tsx) */
+.dt-table h3 { display: flex; align-items: center; gap: 6px; }
+.dt-name { color: var(--qc-ink-3); font-size: 12.5px; }
+.dt-roles { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 0; font-size: 12.5px; }
+.dt-roles div { display: flex; gap: 6px; }
+.dt-roles dt { color: var(--qc-ink-3); }
+.dt-roles dd { margin: 0; }
+.dt-preview { max-height: 260px; }
+.dt-sub { display: block; font-weight: 400; font-size: 11px; color: var(--qc-ink-3); }
+.dt-rownum { color: var(--qc-ink-3); font-variant-numeric: tabular-nums; }
+.dt-switch { display: flex; gap: 6px; padding: 12px 20px 0; }
+.dt-switch button { padding: 6px 12px; border: 1px solid var(--qc-line-strong); border-radius: 999px; background: transparent; color: inherit; font: inherit; font-size: 12.5px; cursor: pointer; }
+.dt-switch button[aria-selected="true"] { border-color: var(--qc-accent); background: color-mix(in srgb, var(--qc-accent) 14%, transparent); }

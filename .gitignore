@@ -68,3 +68,6 @@ backend/queryable_agent.py
 # Cloudflare / OpenNext build output
 .open-next/
 .wrangler/
+
+# Real business datasets used by local tests only (never committed; tests skip without them)
+tests/fixtures/hr_software_counts_*.csv

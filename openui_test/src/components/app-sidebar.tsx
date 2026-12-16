@@ -134,8 +134,11 @@ function SearchShortcut() {
   return null;
 }
 
-/** Meetings: the Zoom Scheduler booking page and Zoom meeting creation (components/zoom-meetings.tsx). */
-function BookMeetingItem() {
+/**
+ * Team Zoom account (managers only): connect the Zoom account that hosts meetings booked from the
+ * chat (backend/meeting_booking.py). Everyone else books a meeting only inside the chat, when they ask.
+ */
+function TeamZoomItem() {
   // Back from Zoom's consent page (/?zoom=connected|cancelled|invalid_state|error):
   // reopen Meetings with the result, then drop the parameter from the address.
   const [returned] = useState<string | null>(() =>
@@ -151,13 +154,13 @@ function BookMeetingItem() {
     <>
       <AgentInterface.SidebarItem
         icon={<CalendarClock size={16} />}
-        aria-label="Meetings: book through Zoom Scheduler or create a Zoom meeting"
+        aria-label="Team Zoom account: connect the account that hosts meetings booked in the chat"
         onClick={(event) => {
           event.stopPropagation();
           setOpen(true);
         }}
       >
-        Meetings
+        Team Zoom account
       </AgentInterface.SidebarItem>
       {open && <ZoomMeetingsDialog result={returned} onClose={() => setOpen(false)} />}
     </>
@@ -165,7 +168,7 @@ function BookMeetingItem() {
 }
 
 /**
- * Sidebar: brand header, New chat + Search + Book a meeting, Data, Analytics,
+ * Sidebar: brand header, New chat + Search, Data, Analytics,
  * Artifacts, the Admin section (administrators; managers see the console only), recent
  * conversations, and the signed-in user at the bottom.
  * Built from OpenUI's own sidebar parts, so collapse, mobile drawer and
@@ -195,7 +198,6 @@ export function renderSidebar({
           >
             Search chats
           </AgentInterface.SidebarItem>
-          <BookMeetingItem />
         </div>
       </div>
 
@@ -232,6 +234,7 @@ export function renderSidebar({
               {tool.label}
             </AgentInterface.SidebarItem>
           ))}
+          {user.role === "manager" && <TeamZoomItem />}
         </SideSection>
       )}
 

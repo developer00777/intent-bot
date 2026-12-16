@@ -137,3 +137,14 @@ def test_tool_reports_the_rejection_reason():
     out = query_mongodb.invoke({"query": json.dumps({"collection": "crm_contacts", "operation": "count",
                                                       "filters": {"cuntry": "USA"}})})
     assert out.startswith("query validation failed: Unknown field 'cuntry'")
+
+
+def test_find_with_pipeline_stages_runs_as_an_aggregation():
+    from backend.query_repair import normalize_query
+
+    query = normalize_query({"collection": "orders", "operation": "find", "filters": {"status": "open"},
+                             "fields": ["region", "amount"],
+                             "pipeline": [{"$sort": {"amount": -1}}, {"$limit": 1}]}, schema={})
+    assert query["operation"] == "aggregate"
+    assert query["pipeline"] == [{"$match": {"status": "open"}}, {"$sort": {"amount": -1}}, {"$limit": 1},
+                                 {"$project": {"_id": 0, "region": 1, "amount": 1}}]

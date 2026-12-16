@@ -163,7 +163,9 @@ def dataset_overview(schema):
 
     from backend.db import db
 
-    labels = {d["name"]: d.get("label") for d in db["app_datasets"].find({}, {"name": 1, "label": 1})}
+    metas = {d["name"]: d for d in db["app_datasets"].find(
+        {}, {"name": 1, "label": 1, "section": 1, "shape": 1, "filename": 1, "columns": 1, "tables": 1})}
+    labels = {name: meta.get("label") for name, meta in metas.items()}
     owners = {}
     for project in db["app_projects"].find({}, {"name": 1, "datasets": 1}):
         for name in project.get("datasets") or []:
@@ -177,7 +179,82 @@ def dataset_overview(schema):
         label = labels.get(name) or name.replace("_", " ").title()
         project = f", project '{owners[name]}'" if name in owners else ""
         lines.append(f"- {name}: '{label}', {count} records{project}")
+        note = _shape_note(metas.get(name) or {})
+        if note:
+            lines.append(f"  {note}")
+    if any((m.get("shape") or {}).get("kind") == "summary" for m in metas.values() if m["name"] in schema):
+        lines.append(
+            "Summary tables hold pre-aggregated counts, one row per label. Answer 'which X has the most Y' by "
+            "sorting that table's count field; never sum a summary table with another table, never join "
+            "tables that come from different sections of a file, and never list individual company names "
+            "from a summary table (they are not in it: return the matching summary row instead).")
     return "\n".join(lines)
+
+
+def _shape_note(meta):
+    """'Table "Country breakdown" of hr.csv: one row per country; counts: companies, contacts.'"""
+
+    shape = meta.get("shape") or {}
+    section = meta.get("section") or {}
+    originals = {c["name"]: c.get("original") or c["name"] for c in meta.get("columns") or []}
+    parts = []
+    if section:
+        parts.append(f"Table '{section.get('title')}' of {meta.get('filename') or 'the file'} "
+                     f"(columns {section.get('range')}, independent of the file's other tables)")
+    if shape.get("kind") == "summary" and shape.get("partition") == "type":
+        kinds = "; ".join(f"type = '{t['type']}' ({t['rows']} rows)" for t in meta.get("tables") or [])
+        parts.append(
+            f"SUMMARY dataset: ONE long table of separate count tables from {meta.get('filename') or 'one file'}. "
+            f"Columns: type (which table the row belongs to), name (the label: a product, industry, country, "
+            f"size band ...), and counts ({', '.join(m for m in shape.get('measures') or [] if m not in ('type', 'name'))}). "
+            f"Tables: {kinds}. ALWAYS $match exactly one 'type' before ranking, sorting or summing (e.g. "
+            "{'type': 'Country'} for countries, {'type': 'Tech Installed'} for software); never add or rank counts "
+            "across different types. Return the columns type, name and the counts so every row is complete. "
+            "To find a product or vendor use a case-insensitive $regex on 'name' within its type (so 'Workday' "
+            "also finds 'Workday Payroll') and return every matching row. Rows are aggregate counts, not "
+            "individual companies")
+    elif shape.get("kind") == "summary":
+        dim = shape["dimension"]
+        parts.append(f"SUMMARY table: one row per {originals.get(dim, dim)} (field {dim}); count fields: "
+                     + ", ".join(shape.get("measures") or [])
+                     + ". Rows are aggregate counts, not individual companies or people")
+    return "; ".join(parts) + "." if parts else ""
+
+
+def verified_context(query, rows):
+    """Context numbers for the written answer, from the same analysis the charts use.
+
+    Shares, ranks, concentration and the profile across a file's other
+    tables are calculated from MongoDB by ``analytics.answer_analysis``; the
+    answer writer may quote them but not invent others. Empty when there is
+    nothing to add.
+    """
+
+    try:
+        from backend.analytics import answer_analysis
+
+        analysis = answer_analysis(query, rows) if isinstance(rows, list) and rows else None
+    except Exception:  # noqa: BLE001 - the answer is written from the result alone
+        analysis = None
+    if not analysis:
+        return ""
+    lines = []
+    if analysis.get("headline"):
+        lines.append(f"- Summary: {analysis['headline']}")
+    for stat in (analysis.get("stats") or [])[:6]:
+        value = stat.get("value")
+        if isinstance(value, (int, float)):
+            shown = f"{value:.1%}" if stat.get("format") == "percent" else f"{value:,.4g}" if isinstance(value, float) and abs(value) < 1000 else f"{value:,.0f}"
+            lines.append(f"- {stat.get('label')}: {shown} ({stat.get('hint') or ''})")
+    for card in (analysis.get("insights") or [])[:6]:
+        lines.append(f"- {card.get('title')} ({card.get('value')}; {card.get('detail')})")
+    for block in (analysis.get("profile") or [])[:5]:
+        top = ", ".join(f"{r['label']} {r['share']:.0%}" for r in block["rows"][:3])
+        lines.append(f"- Separate table '{block['title']}' of the same file (share of its own total): {top}")
+    if not lines:
+        return ""
+    return ("\nVerified context (calculated from the same data; quote, do not recalculate):\n"
+            + "\n".join(lines) + "\n")
 
 
 def decode_tool_result(result):
@@ -256,8 +333,36 @@ def execute_mongodb_query(query_data):
     if is_tool_error(result):
         raise RuntimeError(str(result))
 
+    result = drop_record_ids(query_data, result)
     _trace(query=query_data, rows=result)
     return result
+
+
+_GROUPING_STAGES = {"$group", "$bucket", "$bucketAuto", "$sortByCount", "$facet", "$count"}
+_RECORD_ID = re.compile(r"^[0-9a-f]{24}$")
+
+
+def drop_record_ids(query_data, rows):
+    """Remove MongoDB record ids from plain-record aggregation results.
+
+    An aggregation that only filters, sorts or limits (no $group) returns each
+    record with its internal ``_id``. Charts and summaries read ``_id`` as the
+    group label of a grouped result, so these ids showed up as chart labels
+    ("6b2284f8…"). They carry no business meaning: drop them. Group keys
+    produced by $group and friends are kept unchanged.
+    """
+
+    if not isinstance(query_data, dict) or query_data.get("operation") != "aggregate" or not isinstance(rows, list):
+        return rows
+    stages = query_data.get("pipeline") or []
+    if any(isinstance(stage, dict) and _GROUPING_STAGES & set(stage) for stage in stages):
+        return rows
+    cleaned = []
+    for row in rows:
+        if isinstance(row, dict) and isinstance(row.get("_id"), str) and _RECORD_ID.match(row["_id"]):
+            row = {k: v for k, v in row.items() if k != "_id"}
+        cleaned.append(row)
+    return cleaned
 
 
 # --------------------------------------------------
@@ -974,6 +1079,8 @@ Return the answer only.
     # STEP 5: EXPLAIN THE ACTUAL DATABASE RESULT
     # --------------------------------------------------
 
+    context_block = verified_context(query_data, result)
+
     answer_prompt = f"""
 You are explaining the result of an executed MongoDB query.
 
@@ -1019,6 +1126,16 @@ RULES:
 
 13. Explain the result in simple, professional language.
 
+14. Structure the answer so it is easy to scan:
+    - First line: the direct answer in bold, with its number.
+    - Then "**Key insights**": 2-5 short bullets that put the result in
+      context: share of the total (%), rank, how far ahead the leader is,
+      how concentrated the top values are, ratios between measures, and
+      how it compares with the average. Use ONLY numbers from the result
+      or from the verified context below; never compute new ones.
+    - Then a compact table when several rows are compared.
+    - Never repeat the same number twice.
+{context_block}
 Return only the final answer.
 """
 

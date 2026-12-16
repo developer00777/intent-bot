@@ -56,6 +56,12 @@ services:
         sync: false
       - key: ZOOM_TOKEN_KEY
         sync: false
+      # Optional: in-chat meeting booking (backend/meeting_booking.py). Host defaults to the Zoom
+      # account a manager connected (Admin > Team Zoom account).
+      - key: BOOKING_HOST_USERNAME
+        sync: false
+      - key: BOOKING_TIMEZONE
+        sync: false
       # Encrypts tokens of external MCP servers (defaults to one derived from AUTH_INTERNAL_SECRET)
       - key: MCP_SECRET_KEY
         sync: false

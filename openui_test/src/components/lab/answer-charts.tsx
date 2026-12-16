@@ -68,7 +68,50 @@ export type VisualAnalysis = {
   stats: { label: string; value: number; format: AnyFormat; hint: string }[];
   charts: AnswerChart[];
   insights: AnswerInsight[];
+  /** One plain sentence summing up the answer (data card). */
+  headline?: string;
+  /** Data card: the top of every other table of the same file, as share of that table's total. */
+  profile?: ProfileBlock[];
+  profile_note?: string | null;
 };
+export type ProfileBlock = {
+  dataset: string;
+  title: string;
+  measure: string;
+  total: number;
+  count: number;
+  rows: { label: string; value: number; share: number; other?: boolean }[];
+};
+
+/** Enlyft-style panels: each related table's top labels with their share of its total. */
+function ProfilePanels({ blocks, note, visible }: { blocks: ProfileBlock[]; note?: string | null; visible: boolean }) {
+  return (
+    <section className="lab-profile" aria-label="Profile across the file">
+      <div className="lab-profile__grid">
+        {blocks.map((block) => (
+          <article key={block.dataset} className="lab-profile__card">
+            <header>
+              <strong>By {block.title}</strong>
+              <small>{fmt(block.total, "number")} {block.measure} · {block.count} values</small>
+            </header>
+            <ol>
+              {block.rows.map((row, i) => (
+                <li key={row.label} data-other={row.other ?? false} style={{ ["--kpi" as string]: series(i) }}>
+                  <span className="lab-profile__label" title={row.label}>{row.label}</span>
+                  <span className="lab-profile__bar" aria-hidden="true">
+                    <span style={{ width: visible ? `${Math.max(2, row.share * 100)}%` : 0 }} />
+                  </span>
+                  <span className="lab-profile__share">{(row.share * 100).toFixed(row.share < 0.1 ? 1 : 0)}%</span>
+                </li>
+              ))}
+            </ol>
+          </article>
+        ))}
+      </div>
+      {note && <p className="lab-profile__note">{note}</p>}
+    </section>
+  );
+}
 
 const ICONS: Record<string, React.ReactNode> = {
   leader: <Crown size={15} />,
@@ -668,6 +711,7 @@ export function VisualAnalysisView({ data, compact = false, actions }: { data: V
         <div>
           <p className="lab-answer__eyebrow">Visual analysis{data.collection ? ` · ${data.collection}` : ""}</p>
           <h3 className="lab-answer__title">{data.title}</h3>
+          {data.headline && <p className="lab-answer__headline">{data.headline}</p>}
         </div>
         {actions}
       </header>
@@ -717,6 +761,7 @@ export function VisualAnalysisView({ data, compact = false, actions }: { data: V
           ))}
         </ul>
       )}
+      {data.profile && data.profile.length > 0 && <ProfilePanels blocks={data.profile} note={data.profile_note} visible={visible} />}
       {compact && data.charts.length > charts.length && <p className="lab-answer__more">+{data.charts.length - charts.length} more view{data.charts.length - charts.length > 1 ? "s" : ""} in Explore</p>}
     </section>
   );

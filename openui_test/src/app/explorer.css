@@ -116,7 +116,7 @@
 
 /* ---------- Grid ---------- */
 .dx-grid {
-  position: relative; overflow: auto; max-height: min(68dvh, 760px); min-height: 180px;
+  position: relative; overflow: auto; height: max(420px, calc(100dvh - 330px)); min-height: 180px;
   border: 1px solid var(--qc-line); border-radius: 12px; background: var(--qc-panel-solid);
   transition: opacity 160ms ease;
 }
@@ -311,7 +311,7 @@
   .dx-filters__row { grid-template-columns: 1fr 1fr; }
   .dx-filters__row .qc-input { grid-column: 1 / 2; }
   .dx-pop { position: fixed; top: auto; bottom: 12px; left: 12px; right: 12px; width: auto; }
-  .dx-grid { max-height: 60dvh; }
+  .dx-grid { height: 60dvh; }
   .dx-pager { justify-content: center; }
   .dx-pager > .qc-muted { flex-basis: 100%; text-align: center; }
   .qc-batch__item { grid-template-columns: auto minmax(0, 1fr) 22px auto; }
@@ -343,3 +343,8 @@
 @media (prefers-reduced-motion: reduce) {
   .lab-treemap__cell, .lab-dist__bar { transition: none; opacity: 1; transform: none; }
 }
+
+/* Sheet view: a file with several count tables, side by side like the raw file. */
+.dx-sheet th[data-block-start="true"], .dx-sheet td[data-block-start="true"] { border-left: 2px solid var(--qc-line-strong); }
+.dx-sheet__head { display: block; padding: 9px 10px; font-size: 12px; font-weight: 700; color: var(--qc-ink-2); white-space: nowrap; }
+.dx-sheet th[data-numeric="true"] .dx-sheet__head { text-align: right; }

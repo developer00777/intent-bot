@@ -27,6 +27,9 @@ export type ProjectDataset = {
   updated_at?: string | null;
   /** Newest semantic mapping: confirmed by a person, or only suggested. */
   mapping?: { version: number; status: "confirmed" | "suggested"; needs_review: number; columns: number } | null;
+  filename?: string | null;
+  /** The dataset's own column headers, as written in the file. */
+  columns?: string[];
 };
 
 export type QualityIssue = { level: "info" | "warning"; code: string; message: string; columns?: string[] };

@@ -886,9 +886,176 @@ def answer_analysis(query, rows):
 
     if not result or not (result["charts"] or result["insights"]):
         result = _fallback_analysis(collection, query, rows)
+    try:
+        card = _summary_card(collection, rows) if collection else None
+    except Exception:  # noqa: BLE001 - the answer's own analysis still stands
+        card = None
+    if card:
+        result = _with_card(result, card)
     if not result or not (result["charts"] or result["insights"]):
         return None
     return {**result, "stats": _unique_stats(result.get("stats") or []), "operation": operation, "collection": collection}
+
+
+# ---------------------------------------------------------------- data card (summary tables)
+
+PROFILE_TOP = 5
+
+
+def _dataset_meta(names):
+    from backend.db import db
+
+    return {d["name"]: d for d in db["app_datasets"].find(
+        {"name": {"$in": list(names)}}, {"name": 1, "label": 1, "shape": 1, "tables": 1, "columns": 1})}
+
+
+def _summary_measure(shape, rows):
+    measures = shape.get("measures") or []
+    present = [m for m in measures if any(_numeric(r.get(m)) for r in rows if isinstance(r, dict))]
+    return (present or measures or [None])[0]
+
+
+def _table_ranking(collection, dim, measure, match=None):
+    """Every row of a summary table (or of one type of a long table) as (label, value), largest first."""
+
+    docs = _agg_rows(collection, [{"$match": {**(match or {}), measure: {"$type": "number"}}},
+                                  {"$project": {"_id": 0, "l": f"${dim}", "v": f"${measure}"}},
+                                  {"$sort": {"v": -1}}, {"$limit": 5000}])
+    return [(str(d.get("l")), float(d["v"])) for d in docs if d.get("l") not in (None, "")]
+
+
+def _profile_block(collection, kind, measure):
+    """Top names of one type with their share of that type's total (one Enlyft-style panel)."""
+
+    ranking = _table_ranking(collection, "name", measure, {"type": kind})
+    total = sum(v for _, v in ranking)
+    if len(ranking) < 2 or total <= 0:
+        return None
+    rows = [{"label": l, "value": v, "share": v / total} for l, v in ranking[:PROFILE_TOP]]
+    rest = total - sum(r["value"] for r in rows)
+    if rest > 0 and len(ranking) > PROFILE_TOP:
+        rows.append({"label": f"Other ({len(ranking) - PROFILE_TOP})", "value": rest, "share": rest / total, "other": True})
+    return {"dataset": f"{collection}:{kind}", "title": kind, "measure": _words(measure), "total": total,
+            "count": len(ranking), "rows": rows}
+
+
+def _summary_card(collection, rows):
+    """Context for an answer read from a summary table (one row per label with counts).
+
+    Like a technology data card: what share of the whole the answer is, its
+    rank, how concentrated the table is, ratios between its measures, and -
+    for a long table of several count tables (Type | Name | counts) - the top
+    of every other type (industry, country, size, revenue ...) as
+    share-of-total panels. Every number is read from the stored rows; counts
+    of different types are never added together.
+    """
+
+    meta = _dataset_meta([collection]).get(collection) or {}
+    shape = meta.get("shape") or {}
+    if shape.get("kind") != "summary" or not shape.get("dimension"):
+        return None
+    dim = shape["dimension"]
+    partitioned = shape.get("partition") == "type"
+    measures = [m for m in shape.get("measures") or [] if m not in ("type", "name")]
+    measure = _summary_measure({"measures": measures}, rows)
+    if not measure:
+        return None
+    dict_rows = [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+    kind, match = None, {}
+    if partitioned:
+        kinds = [r.get("type") for r in dict_rows if isinstance(r.get("type"), str)]
+        if not kinds:
+            return None
+        kind = max(set(kinds), key=kinds.count)
+        match = {"type": kind}
+    ranking = _table_ranking(collection, dim, measure, match)
+    total = sum(v for _, v in ranking)
+    if not ranking or total <= 0:
+        return None
+    originals = {c["name"]: c.get("original") or c["name"] for c in meta.get("columns") or []}
+    dim_word = (kind or originals.get(dim) or _pretty(dim)).lower()
+    m_word = _words(measure)
+    position = {label: i + 1 for i, (label, _) in enumerate(ranking)}
+
+    answered = []
+    for r in dict_rows:
+        if kind and r.get("type") != kind:
+            continue
+        label = r.get(dim) if dim in r else (r.get("_id") if isinstance(r.get("_id"), str) else None)
+        if label not in (None, "") and _numeric(r.get(measure)):
+            answered.append((str(label), float(r[measure]), r))
+    stats, insights = [], []
+    subset = answered and len(answered) < len(ranking)
+    if subset:
+        part = sum(v for _, v, _ in answered)
+        stats.append({"label": f"Share of all {m_word}", "value": part / total, "format": "percent",
+                      "hint": f"{_short(part)} of {_short(total)}{f' ({kind})' if kind else ''}"})
+        top_label, top_value, top_row = max(answered, key=lambda a: a[1])
+        if top_label in position:
+            stats.append({"label": "Rank", "value": position[top_label], "format": "number",
+                          "hint": f"{top_label} among {len(ranking):,} {dim_word} values"})
+        insights.append({"kind": "leader", "title": f"{top_label} holds {top_value / total:.1%} of all {m_word}",
+                         "value": f"#{position.get(top_label, '?')}",
+                         "detail": f"{_short(top_value)} of {_short(total)} across {len(ranking):,} {dim_word} values"})
+        if len(answered) > 1:
+            insights.append({"kind": "concentration", "title": f"These {len(answered)} rows together hold {part / total:.1%}",
+                             "value": f"{part / total:.0%}", "detail": f"{_short(part)} {m_word} of {_short(total)}"})
+        # Ratio between two measures (e.g. contacts per company) against the whole table.
+        other = next((m for m in measures if m != measure and _numeric(top_row.get(m))), None)
+        if other and top_value:
+            whole = _agg_rows(collection, [{"$match": match}, {"$group": {"_id": None, "a": {"$sum": f"${other}"}}}])
+            if whole and whole[0].get("a"):
+                mine, base = float(top_row[other]) / top_value, whole[0]["a"] / total
+                diff = mine / base - 1 if base else 0
+                insights.append({"kind": "jump" if diff >= 0 else "drop",
+                                 "title": f"{top_label}: {mine:,.1f} {_words(other)} per {_singular(m_word)}",
+                                 "value": f"{diff:+.0%}", "detail": f"vs {base:,.1f} across all {dim_word} values"})
+    stats.append({"label": f"Total {m_word}", "value": total, "format": "number",
+                  "hint": f"all {len(ranking):,} {dim_word} values"})
+    leader, lead_value = ranking[0]
+    if len(ranking) >= 4:
+        top3 = sum(v for _, v in ranking[:3])
+        insights.append({"kind": "concentration", "title": f"Top 3 {dim_word} values hold {top3 / total:.0%} of {m_word}",
+                         "value": f"{top3 / total:.0%}", "detail": ", ".join(l for l, _ in ranking[:3])})
+    if len(ranking) >= 2 and ranking[1][1]:
+        insights.append({"kind": "spread", "title": f"#1 {leader} is {lead_value / ranking[1][1]:.1f}× #2 {ranking[1][0]}",
+                         "value": f"{lead_value / total:.0%}", "detail": f"{_short(lead_value)} vs {_short(ranking[1][1])} {m_word}"})
+
+    profile = []
+    if partitioned:
+        for other_kind in [t.get("type") for t in meta.get("tables") or [] if t.get("type") != kind]:
+            block = _profile_block(collection, other_kind, measure)
+            if block:
+                profile.append(block)
+    focus = answered[0][0] if subset and len(answered) == 1 else None
+    lead = (f"{focus} has {_short(answered[0][1])} {m_word} ({answered[0][1] / total:.1%} of {_short(total)}), "
+            f"rank #{position.get(focus, '?')} of {len(ranking):,} {dim_word} values." if focus else
+            f"{_short(total)} {m_word} across {len(ranking):,} {dim_word} values; {leader} leads with "
+            f"{lead_value / total:.0%}.")
+    if profile:
+        lead += " Across the file, " + m_word + " are most often in " + ", ".join(
+            f"{b['rows'][0]['label']} ({b['title']}, {b['rows'][0]['share']:.0%})" for b in profile[:4]) + "."
+    return {"headline": lead, "stats": stats, "insights": insights, "profile": profile,
+            "profile_note": ("Each panel is another Type in the same dataset, shown as share of its own total. "
+                             "The file does not split these counts per row of this Type.") if profile else None}
+
+
+def _singular(word):
+    """'companies' -> 'company', 'contacts' -> 'contact' (for 'contacts per company')."""
+
+    if word.endswith("ies"):
+        return word[:-3] + "y"
+    return word[:-1] if word.endswith("s") and not word.endswith("ss") else word
+
+
+def _with_card(result, card):
+    base = result or {"title": "Data card", "stats": [], "charts": [], "insights": []}
+    return {**base,
+            "headline": card["headline"],
+            "stats": (base.get("stats") or [])[:3] + card["stats"],
+            "insights": card["insights"] + (base.get("insights") or []),
+            "profile": card["profile"],
+            "profile_note": card.get("profile_note")}
 
 
 def _unique_stats(stats):

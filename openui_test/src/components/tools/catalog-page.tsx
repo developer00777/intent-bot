@@ -25,7 +25,8 @@ import {
   X,
 } from "lucide-react";
 
-import { DatasetUpload, QualityPanel } from "@/components/dataset-upload";
+import { QualityPanel } from "@/components/dataset-upload";
+import { QuickUpload } from "@/components/quick-upload";
 import { FileViewer } from "@/components/file-viewer";
 import { CompareView, ImportHistory, ImportHistoryTitle } from "@/components/tools/data-file-panel";
 import { DatacardExtras } from "@/components/tools/datacard-extras";
@@ -247,11 +248,9 @@ function DatasetCard({
           </span>
         )}
         {dataset.mapping && (
-          <span className="qc-tag qc-mapping-state" data-state={dataset.mapping.status === "confirmed" && !dataset.mapping.needs_review ? "confirmed" : "review"}
-                title="Meaning of each column (semantic mapping). Confirmed meanings guide how questions are answered.">
-            {dataset.mapping.status === "confirmed"
-              ? `Meanings confirmed · v${dataset.mapping.version}`
-              : `Meanings suggested · ${dataset.mapping.needs_review ? `${dataset.mapping.needs_review} to review` : "not confirmed"}`}
+          <span className="qc-tag qc-mapping-state" data-state={dataset.mapping.status === "confirmed" ? "confirmed" : "auto"}
+                title="Meaning of each column, detected automatically from the column names and values when the file was uploaded. It guides how questions are answered.">
+            {dataset.mapping.status === "confirmed" ? "Column meanings confirmed" : "Column meanings detected"}
           </span>
         )}
         {score != null && (
@@ -261,6 +260,11 @@ function DatasetCard({
         )}
       </div>
       {dataset.description && <p>{dataset.description}</p>}
+      {dataset.columns && dataset.columns.length > 0 && (
+        <p className="qc-dataset-card__columns" title="Columns of this dataset">
+          <Columns3 size={12} aria-hidden="true" /> {dataset.columns.join(" · ")}
+        </p>
+      )}
       <div className="qc-tags">
         {(dataset.tags ?? []).map((t) => <span key={t} className="qc-tag">#{t}</span>)}
         <button type="button" className="qc-tag" onClick={() => setOpen(open === "tags" ? "" : "tags")}>
@@ -534,7 +538,7 @@ export function CatalogPage({ isAdmin = false }: { isAdmin?: boolean }) {
             ? "Upload a CSV or Excel file to get started. Once it is imported you can ask questions about it, build dashboards and group it into projects."
             : "Nothing has been shared with you yet. Your role can read and query datasets; ask an administrator to share one or to let you upload."}</p>
           {!canUpload ? null : mode === "upload" ? (
-            <DatasetUpload projects={projects} onDone={() => { setMode(""); refresh(); }} onCancel={() => setMode("")} />
+            <QuickUpload onDone={refresh} onCancel={() => setMode("")} />
           ) : (
             <div>
               <button type="button" className="qc-primary-button" onClick={() => setMode("upload")}><FileSpreadsheet size={15} /> Upload a dataset</button>
@@ -554,7 +558,7 @@ export function CatalogPage({ isAdmin = false }: { isAdmin?: boolean }) {
             {canUpload && <button type="button" className="qc-ghost-button" onClick={() => setMode(mode === "upload" ? "" : "upload")}><FileSpreadsheet size={13} /> Add dataset</button>}
           </div>
           {mode === "upload" && (
-            <section className="qc-tile"><DatasetUpload projects={projects} onDone={refresh} onCancel={() => setMode("")} /></section>
+            <section className="qc-tile"><QuickUpload onDone={refresh} onCancel={() => setMode("")} /></section>
           )}
           {cards(unassigned.map((d) => ({ d })))}
         </section>
@@ -593,8 +597,8 @@ export function CatalogPage({ isAdmin = false }: { isAdmin?: boolean }) {
           {mode === "upload" && (
             <section className="qc-tile" aria-label="Add a dataset">
               <h3 className="qc-tile__title"><FileSpreadsheet size={15} /> Add a dataset to {current.name}</h3>
-              <p className="qc-muted">For a multi-sheet workbook (one industry per sheet), pick the sheet after the file is read. Check the data-quality report before importing.</p>
-              <DatasetUpload key={current.id} project={current.id} projects={projects} onDone={refresh} />
+              <p className="qc-muted">Drop a file: it is structured into one clean sheet and saved right away.</p>
+              <QuickUpload key={current.id} project={current.id} onDone={refresh} />
             </section>
           )}
           {!current.enabled && (

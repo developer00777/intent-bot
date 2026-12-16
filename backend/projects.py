@@ -259,6 +259,9 @@ def _dataset_info(name, uploads, meta):
         "version": upload.get("version"),
         "updated_at": _iso(upload.get("uploaded_at")) if upload.get("uploaded_at") else None,
         "mapping": _mapping_summary(name) if upload else None,
+        "filename": upload.get("filename"),
+        "columns": [c.get("original") or c.get("name") for c in upload.get("columns") or []
+                    if not str(c.get("original") or "").startswith("derived from")][:12],
     }
 
 

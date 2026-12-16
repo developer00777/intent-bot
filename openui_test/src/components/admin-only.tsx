@@ -4,7 +4,8 @@ import { useEffect, useState } from "react";
 import { FileSpreadsheet, ShieldAlert } from "lucide-react";
 
 import { BatchUpload } from "@/components/batch-upload";
-import { DatasetUpload, isDatasetFile } from "@/components/dataset-upload";
+import { isDatasetFile } from "@/components/dataset-upload";
+import { QuickUpload } from "@/components/quick-upload";
 import { DocumentPreview, isPreviewFile } from "@/components/document-preview";
 import { useAsk } from "@/components/tools/shared";
 import { can, roleLabel, type SessionUser } from "@/lib/api";
@@ -139,7 +140,7 @@ export function ChatFileDrop({ enabled }: { enabled: boolean }) {
         <div className="qc-modal" role="dialog" aria-modal="true" aria-label="Add a dataset" onClick={() => setFile(null)}>
           <div className="qc-modal__card" onClick={(event) => event.stopPropagation()}>
             <h2 className="qc-section-title"><FileSpreadsheet size={15} /> Add a dataset</h2>
-            <DatasetUpload
+            <QuickUpload
               initialFile={file}
               onCancel={() => setFile(null)}
               onAsk={(result) => {

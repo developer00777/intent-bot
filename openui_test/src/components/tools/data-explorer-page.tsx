@@ -15,7 +15,6 @@ import {
   Download,
   FileSpreadsheet,
   Filter,
-  FolderOpen,
   Globe2,
   Hash,
   History,
@@ -39,6 +38,7 @@ import { BatchUpload } from "@/components/batch-upload";
 import { LoadState, ToolPage, useApi, useAsk } from "@/components/tools/shared";
 import { authFetch, errorMessage } from "@/lib/api";
 import { useExplorerLink, type ExplorerFilter } from "@/lib/explorer-link";
+import { notifyProjectsChanged } from "@/lib/project";
 import { useCan } from "@/lib/session";
 import { useLocalStorage } from "@/lib/use-browser";
 
@@ -66,6 +66,8 @@ type DatasetInfo = {
   quality_score?: number | null;
   temporary?: boolean;
   expires_at?: string | null;
+  /** A file with several count tables, stored as one table: its Type values. */
+  types?: string[];
 };
 
 type Column = { name: string; type: string; pii: boolean; derived: boolean };
@@ -172,19 +174,18 @@ function DatasetLibrary({
     { title: "Shared uploads", items: visible.filter((d) => d.source === "upload" && d.owner !== username) },
   ];
 
-  const item = (d: DatasetInfo, nested = false) => (
+  const item = (d: DatasetInfo) => (
     <button
       key={d.name}
       type="button"
       className="dx-lib__item"
-      data-nested={nested}
       aria-current={d.name === selected}
       onClick={() => onSelect(d.name)}
       title={d.filename ? `${d.filename}${d.sheet ? ` · ${d.sheet}` : ""}` : d.name}
     >
-      {nested ? <Table2 size={14} /> : d.source === "upload" ? <FileSpreadsheet size={14} /> : <Database size={14} />}
+      {d.source === "upload" ? <FileSpreadsheet size={14} /> : <Database size={14} />}
       <span className="dx-lib__text">
-        <strong>{nested && d.sheet ? d.sheet : d.label}</strong>
+        <strong>{d.label}</strong>
         <span>{compact(d.rows)} rows · {d.columns} cols</span>
       </span>
       {d.source === "upload" && (d.visibility === "private"
@@ -205,30 +206,12 @@ function DatasetLibrary({
         </button>
       </div>
       <div className="dx-lib__groups">
-        {groups.map((group) => {
-          if (!group.items.length) return null;
-          // Several sheets of one workbook show as a folder.
-          const byFile = new Map<string, DatasetInfo[]>();
-          for (const d of group.items) {
-            const key = d.source === "upload" && d.filename ? d.filename : `__${d.name}`;
-            byFile.set(key, [...(byFile.get(key) ?? []), d]);
-          }
-          return (
-            <section key={group.title} className="dx-lib__group">
-              <h3>{group.title} <small>{group.items.length}</small></h3>
-              {[...byFile.entries()].map(([file, items]) =>
-                items.length > 1 && !file.startsWith("__") ? (
-                  <div key={file} className="dx-lib__folder">
-                    <span className="dx-lib__folder-name"><FolderOpen size={14} /> {file}</span>
-                    {items.map((d) => item(d, true))}
-                  </div>
-                ) : (
-                  items.map((d) => item(d))
-                ),
-              )}
-            </section>
-          );
-        })}
+        {groups.map((group) => group.items.length > 0 && (
+          <section key={group.title} className="dx-lib__group">
+            <h3>{group.title} <small>{group.items.length}</small></h3>
+            {group.items.map((d) => item(d))}
+          </section>
+        ))}
         {!visible.length && <p className="qc-muted dx-lib__empty">No datasets match “{query}”.</p>}
       </div>
     </aside>
@@ -539,13 +522,78 @@ function EditableCell({
   );
 }
 
+type SheetBlock = { type: string; range?: string | null; headers: string[]; kinds: string[]; rows: unknown[][] };
+
+function sheetCell(value: unknown, kind: string) {
+  if (value === null || value === undefined || value === "") return "";
+  if (typeof value === "number" && NUMERIC.has(kind)) return value.toLocaleString();
+  return String(value);
+}
+
+/**
+ * A file with several count tables, shown as ONE structured sheet laid out
+ * like the raw file: each table's columns side by side (GET /sheet).
+ */
+function SheetView({ dataset }: { dataset: string }) {
+  const sheet = useApi<{ blocks: SheetBlock[]; rows: number }>(`/api/explorer/${encodeURIComponent(dataset)}/sheet`);
+  const [q, setQ] = useState("");
+  if (!sheet.data) return <LoadState loading={sheet.loading} error={sheet.error} onRetry={sheet.reload} />;
+  const { blocks, rows } = sheet.data;
+  const needle = q.trim().toLowerCase();
+  const indexes = Array.from({ length: rows }, (_, i) => i).filter((i) =>
+    !needle || blocks.some((b) => b.rows[i]?.some((v) => v != null && String(v).toLowerCase().includes(needle))));
+  return (
+    <>
+      <div className="dx-toolbar">
+        <label className="dx-search dx-search--grow">
+          <Search size={14} aria-hidden="true" />
+          <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search the sheet" aria-label="Search the sheet" />
+          {q && <button type="button" aria-label="Clear search" onClick={() => setQ("")}><X size={12} /></button>}
+        </label>
+      </div>
+      <div className="dx-grid">
+        <table className="dx-table dx-sheet">
+          <thead>
+            <tr>
+              <th className="dx-rownum" scope="col">#</th>
+              {blocks.map((b, bi) => b.headers.map((h, hi) => (
+                <th key={`${bi}-${hi}`} scope="col" data-numeric={NUMERIC.has(b.kinds[hi])} data-block-start={hi === 0 && bi > 0}>
+                  <span className="dx-sheet__head">{h}</span>
+                </th>
+              )))}
+            </tr>
+          </thead>
+          <tbody>
+            {indexes.map((i) => (
+              <tr key={i}>
+                <th className="dx-rownum" scope="row">{i + 1}</th>
+                {blocks.map((b, bi) => b.headers.map((_, hi) => (
+                  <td key={`${bi}-${hi}`} className="dx-cell" data-numeric={NUMERIC.has(b.kinds[hi])} data-block-start={hi === 0 && bi > 0}>
+                    {sheetCell(b.rows[i]?.[hi], b.kinds[hi])}
+                  </td>
+                )))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <footer className="dx-pager">
+        <span className="qc-muted">
+          {blocks.length} tables side by side · {blocks.map((b) => `${b.type} ${b.rows.length.toLocaleString()}`).join(" · ")}
+          {needle ? ` · ${indexes.length.toLocaleString()} matching rows` : ""}
+        </span>
+      </footer>
+    </>
+  );
+}
+
 export function DataExplorerPage({ username }: { username: string }) {
   const ask = useAsk();
   const datasetsApi = useApi<{ datasets: DatasetInfo[] }>("/api/explorer/datasets");
   const datasets = useMemo(() => datasetsApi.data?.datasets ?? [], [datasetsApi.data]);
   const [stored, setStored] = useLocalStorage("qc-explorer-dataset");
   const [selected, setSelected] = useState("");
-  const [tab, setTab] = useState<"data" | "profile" | "history">("data");
+  const [tab, setTab] = useState<"sheet" | "data" | "profile" | "history">("data");
   const [page, setPage] = useState(1);
   const [size, setSize] = useState(50);
   const [sort, setSort] = useState<{ column: string; dir: "asc" | "desc" } | null>(null);
@@ -579,7 +627,7 @@ export function DataExplorerPage({ username }: { username: string }) {
   const choose = useCallback((name: string, nextFilters: ExplorerFilter[] = []) => {
     setSelected(name);
     setStored(name);
-    setTab("data");
+    setTab(nextFilters.length ? "data" : "sheet");
     setLinkNote("");
     resetView(nextFilters);
   }, [resetView, setStored]);
@@ -663,6 +711,10 @@ export function DataExplorerPage({ username }: { username: string }) {
   }, [toast]);
 
   const info = datasets.find((d) => d.name === selected);
+  // A file with several count tables: shown first as one side-by-side sheet, like the raw file.
+  const structured = Boolean(info?.types && info.types.length > 1);
+  // A structured multi-table file has no long row list: the Sheet replaces it.
+  const view = tab === "sheet" && !structured ? "data" : tab === "data" && structured ? "sheet" : tab;
   const current = body && body.dataset === selected ? body : null;
   const columns = current?.columns ?? [];
   const shown = columns.filter((c) => !hidden.has(c.name));
@@ -739,10 +791,10 @@ export function DataExplorerPage({ username }: { username: string }) {
 
   return (
     <ToolPage
+      wide
       icon={<Table2 size={14} />}
       eyebrow="Data explorer"
       title="Explore every row"
-      description="Browse, search, filter and sort the full data behind every answer. Open a column profile to spot gaps and outliers, and edit your own uploads with a full undo history."
       actions={
         <button type="button" className="qc-ghost-button" onClick={() => { datasetsApi.reload(); setNonce((n) => n + 1); }}>
           <RefreshCw size={13} /> Refresh
@@ -805,9 +857,9 @@ export function DataExplorerPage({ username }: { username: string }) {
             )}
 
             <div className="qc-tabs dx-tabs" role="tablist" aria-label="Dataset views">
-              {([["data", "Data", Table2], ["profile", "Profile", Sigma], ["history", "Edit history", History]] as const).map(([id, label, Icon]) => (
-                (id !== "history" || info?.can_edit) && (
-                  <button key={id} type="button" role="tab" className="qc-tab" aria-selected={tab === id} onClick={() => setTab(id)}>
+              {([["sheet", "Sheet", FileSpreadsheet], ["data", "Data", Table2], ["profile", "Profile", Sigma], ["history", "Edit history", History]] as const).map(([id, label, Icon]) => (
+                (id !== "history" || info?.can_edit) && (structured ? id !== "data" : id !== "sheet") && (
+                  <button key={id} type="button" role="tab" className="qc-tab" aria-selected={view === id} onClick={() => setTab(id)}>
                     <Icon size={13} /> {label}
                     {id === "data" && current && <small>{current.total.toLocaleString()}</small>}
                   </button>
@@ -815,10 +867,11 @@ export function DataExplorerPage({ username }: { username: string }) {
               ))}
             </div>
 
-            {tab === "profile" && selected && <ProfileView key={`${selected}-${nonce}`} dataset={selected} onDrill={drill} />}
-            {tab === "history" && selected && <HistoryView key={selected} dataset={selected} onUndone={() => setNonce((n) => n + 1)} />}
+            {view === "sheet" && selected && <SheetView key={`${selected}-${nonce}`} dataset={selected} />}
+            {view === "profile" && selected && <ProfileView key={`${selected}-${nonce}`} dataset={selected} onDrill={drill} />}
+            {view === "history" && selected && <HistoryView key={selected} dataset={selected} onUndone={() => setNonce((n) => n + 1)} />}
 
-            {tab === "data" && (
+            {view === "data" && (
               <>
                 <div className="dx-toolbar" ref={toolbar}>
                   <label className="dx-search dx-search--grow">
@@ -973,6 +1026,7 @@ export function DataExplorerPage({ username }: { username: string }) {
               onDone={(results) => {
                 if (results[0]) awaiting.current = results[0].name;
                 datasetsApi.reload();
+                notifyProjectsChanged();
               }}
             />
           </div>
